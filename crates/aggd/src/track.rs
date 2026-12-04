@@ -1526,6 +1526,21 @@ pub struct External {
     pub time: Option<Ms>,
 }
 
+/// A barometric altitude from elsewhere gives a geometric one by the
+/// difference the aircraft's last velocity message carried, while that
+/// difference is current. Measured on readsb with BaseStation lines every
+/// 2 s and velocity messages stating +225 ft: every line's altitude came
+/// back as alt_geom 225 ft higher until 60 s after the last velocity
+/// message (in three histories: lines that took over from the aircraft's
+/// own altitude, lines that were its only altitude, one velocity message
+/// among lines), and the last one made then stood its own 60 s and went,
+/// 120 s after the velocity message.
+fn geom_from_delta(a: &mut Aircraft, baro: i32, src: Source, now: Ms) {
+    if let Some(d) = a.geom_delta.get(now) {
+        a.alt_geom.accept(baro + d, src, now);
+    }
+}
+
 /// `now` is the time of the data, `wall` the time it arrived.
 pub fn apply_external(a: &mut Aircraft, e: &External, now: Ms, wall: Ms) -> Pos {
     a.seen = a.seen.max(if e.source == Source::Jaero { now } else { wall });
@@ -1533,7 +1548,9 @@ pub fn apply_external(a: &mut Aircraft, e: &External, now: Ms, wall: Ms) -> Pos 
     a.messages = a.messages.wrapping_add(1);
     let src = e.source;
     if let Some(v) = e.alt_baro {
-        a.alt_baro.accept(v, src, now);
+        if a.alt_baro.accept(v, src, now) && e.alt_geom.is_none() {
+            geom_from_delta(a, v, src, now);
+        }
     }
     if let Some(v) = e.alt_geom {
         a.alt_geom.accept(v, src, now);
@@ -2504,6 +2521,47 @@ mod tests {
         feed(&mut b, &enc::ident(2, b"TEST123 ", 0xA3), T0 + 120_000);
         assert_eq!(b.category_shown(T0 + 2_339_000), Some(0xA3));
         assert_eq!(b.category_shown(T0 + 2_341_000), None);
+    }
+
+    #[test]
+    fn a_basestation_altitude_gives_a_geometric_one_by_the_last_difference() {
+        // as probed on readsb: its own messages (velocity +225 ft) until
+        // 35 s, BaseStation lines every 2 s climbing 25 ft a second
+        let line = |sec: u64| External { source: Source::Sbs, pos: Some((45.503, 9.25)), alt_baro: Some(30_000 + 25 * sec as i32), ..Default::default() };
+        let mut a = Aircraft::new(1, T0);
+        for sec in 0..=200u64 {
+            let t = T0 + sec * 1000;
+            if sec <= 35 {
+                feed(&mut a, &enc::airborne_position(1, 45.5, 9.25, 36000, sec % 2 == 1, 11), t);
+                feed(&mut a, &enc::velocity(1, 440.0, 250.0, -640, Some(225)), t + 100);
+            }
+            if sec >= 4 && sec % 2 == 0 {
+                apply_external(&mut a, &line(sec), t + 200, t + 200);
+            }
+            let at = t + 300;
+            match sec {
+                30 => assert_eq!(a.alt_geom.get(at), Some(36225), "its own"),
+                // the lines have the altitude once its own is 15 s old
+                52 | 94 => {
+                    assert_eq!(a.alt_baro.get(at), Some(30_000 + 25 * sec as i32));
+                    assert_eq!(a.alt_geom.get(at), Some(30_225 + 25 * sec as i32), "{sec} s");
+                    assert_eq!(a.alt_geom.src, Source::Sbs);
+                }
+                // the difference is 60 s old: the last one made stands
+                96 | 153 => assert_eq!(a.alt_geom.get(at), Some(30_225 + 25 * 94), "{sec} s"),
+                156 => assert_eq!(a.alt_geom.get(at), None),
+                _ => {}
+            }
+        }
+        // lines that are the only altitude it has
+        let mut b = Aircraft::new(2, T0);
+        feed(&mut b, &enc::velocity(2, 440.0, 250.0, -640, Some(225)), T0);
+        apply_external(&mut b, &line(4), T0 + 4000, T0 + 4000);
+        assert_eq!(b.alt_geom.get(T0 + 4000), Some(30_325));
+        apply_external(&mut b, &line(60), T0 + 60_000, T0 + 60_000);
+        assert_eq!(b.alt_geom.get(T0 + 60_000), Some(31_725));
+        apply_external(&mut b, &line(62), T0 + 62_000, T0 + 62_000);
+        assert_eq!(b.alt_geom.get(T0 + 62_000), Some(31_725), "the difference has lapsed");
     }
 
     #[test]
