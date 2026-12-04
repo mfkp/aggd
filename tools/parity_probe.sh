@@ -6,7 +6,7 @@
 HERE=$(cd "$(dirname "$0")" && pwd)
 IMG=${IMG:-ghcr.io/sdr-enthusiasts/docker-tar1090:latest}
 W=${W:-$(mktemp -d)}
-BIN=$1; RUN=${2:-0}; GRPS=${3:-ABCDEFGHIJKR}
+BIN=$1; RUN=${2:-0}; GRPS=${3:-ABCDEFGHIJKMR}
 docker rm -f aggd-parity-ref >/dev/null 2>&1
 for d in ref refhist cand candhist; do rm -rf "$W/$d"; mkdir -p "$W/$d"; chmod 777 "$W/$d"; done
 # readsb dials its MLAT connector out; socat joins that to a port the probe can reach

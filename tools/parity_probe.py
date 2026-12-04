@@ -45,6 +45,8 @@ def label(a):
         return "absent"
     if a.get("lat") is None:
         return "nowhere"
+    if abs(a["lon"] - P[1]) < 0.01 and -0.01 < a["lat"] - P[0] < 0.1:
+        return "P%+.1fkm" % ((a["lat"] - P[0]) * 111.2) if abs(a["lat"] - P[0]) > 0.002 else "P"
     best, bd = None, 9e9
     for n, p in PLACES.items():
         d = abs(a["lat"] - p[0]) + abs(a["lon"] - p[1])
@@ -123,6 +125,13 @@ case("R", "ADS-B zero pair first, then good 1/s from 4", pair(1.0, ZERO, 0.5) + 
 case("R", "ADS-B steady, one far pair at 20", sum((pair(1.0 + s, FAR if s == 19 else P, 0.5) for s in range(40)), []), 42)
 case("R", "ADS-B steady, 3 s of far at 20", sum((pair(1.0 + s, FAR if 19 <= s < 22 else P, 0.5) for s in range(40)), []), 42)
 case("R", "ADS-B one pair", pair(1.0, P, 0.5), 15)
+
+for km in (0.5, 1, 2, 3):
+    case("M", f"MLAT 1/s, {km} km step at 20 then on", seq("mlat", 1.0, 1.0, 42, lambda t, km=km: P if t < 19.5 else north(km)), 42)
+    case("M", f"SBS 1/s, {km} km step at 20 then on", seq("sbs", 1.0, 1.0, 42, lambda t, km=km: P if t < 19.5 else north(km)), 42)
+case("M", "MLAT 1/s, no gs, 2 km step at 20", [(e[0], e[1], e[2], (0, "")) for e in seq("mlat", 1.0, 1.0, 42, lambda t: P if t < 19.5 else north(2))], 42)
+case("M", "MLAT 1/s, one 2 km line at 20", seq("mlat", 1.0, 1.0, 42, lambda t: north(2) if 19.5 < t < 20.5 else P), 42)
+case("M", "SBS every 5 s, 2 km step at 21", seq("sbs", 1.0, 5.0, 42, lambda t: P if t < 20 else north(2)), 42)
 
 def main():
     rb, rs, rm, rj, cb, cs, cm, cj, bench, run = sys.argv[1:11]
