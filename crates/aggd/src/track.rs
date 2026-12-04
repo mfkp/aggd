@@ -1031,6 +1031,9 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
     }
     if let Some(v) = op.sil_per_sample {
         a.sil_type = if v { 2 } else { 1 };
+    } else if op.sil.is_some() {
+        // a target state message, a version 1 status message
+        sil_unqualified(a);
     }
     if let Some(v) = op.gva {
         a.gva.accept(v, src, now);
@@ -1051,9 +1054,7 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
         if let Some((nac_p, sil)) = modes::v0_accuracy(m.tc) {
             a.nac_p.accept(nac_p, src, now);
             a.sil.accept(sil, src, now);
-            if a.sil_type == 255 {
-                a.sil_type = 0;
-            }
+            sil_unqualified(a);
         }
     }
     let mut out = Applied { pos: Pos::None, lat: 0.0, lon: 0.0 };
@@ -1068,9 +1069,7 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
             if let Some((nac_p, sil)) = modes::v0_accuracy(c.tc) {
                 a.nac_p.accept(nac_p, src, now);
                 a.sil.accept(sil, src, now);
-                if a.sil_type == 255 {
-                    a.sil_type = 0;
-                }
+                sil_unqualified(a);
             }
         }
         out.pos = position(a, &c, src, now, rx, rx_ref, key);
@@ -1442,6 +1441,24 @@ const ANCHOR_HOLD: u32 = 30_000;
 
 /// How long a version stands on an aircraft that is not placed.
 const VERSION_HOLD: Ms = 45_000;
+
+/// A SIL from a message that says nothing of what it is per (a target
+/// state message, a version 1 status message, a version 0 position): its
+/// kind is "unknown" where none is held, or where a BaseStation position
+/// has hidden the one stated. One stated per hour or per sample stands.
+/// Measured on readsb (sil_type after each, aggd showing none in the
+/// first four): target state messages alone, "unknown"; a BaseStation
+/// position, then target state messages, "unknown", and so with the
+/// status message's "perhour" stated before the BaseStation position; a
+/// BaseStation position, then version 0 position messages, "unknown";
+/// version 1 status messages alone, "unknown"; "perhour" or "persample"
+/// stated, then target state messages, as stated. (The supplement bit a
+/// target state message may carry changes none of that.)
+fn sil_unqualified(a: &mut Aircraft) {
+    if a.sil_type == 255 || a.sil_type == 3 {
+        a.sil_type = 0;
+    }
+}
 
 /// The version of an aircraft's own ADS-B, from one of its squitters
 /// (`stated` if it is a status message): what is stated, when that
@@ -2674,6 +2691,55 @@ mod tests {
             assert!((b.pos.v.0 - lat).abs() < 1e-4);
             assert_eq!((b.nic, b.rc), (0, 0), "message {i}");
         }
+    }
+
+    #[test]
+    fn a_sil_that_says_nothing_of_its_kind_is_unknown() {
+        // each history as probed on readsb; 0 unknown, 1 per hour, 2 per
+        // sample, 3 hidden by a BaseStation position, 255 never stated
+        let ts = |addr: u32| enc::target_state(addr, 36000, 1013.6, 250.0, 0x13);
+        let sbs = External { source: Source::Sbs, pos: Some((45.7, 9.25)), alt_baro: Some(36000), ..Default::default() };
+        let me = |f: [u8; 14]| {
+            let mut b = [0u8; 8];
+            b[1..].copy_from_slice(&f[4..11]);
+            u64::from_be_bytes(b)
+        };
+        // target state messages alone
+        let mut a = Aircraft::new(1, T0);
+        feed(&mut a, &ts(1), T0);
+        assert_eq!(a.sil_type, 0);
+        let v = crate::json::View { now: T0, reg: None, receiver_count: false, site: None, long_db: false };
+        let mut o = String::new();
+        crate::json::aircraft(&mut o, &a, &v, None);
+        assert!(o.contains("\"sil_type\":\"unknown\""), "{o}");
+        // per hour stated, a BaseStation position, target state messages
+        let mut a = Aircraft::new(2, T0);
+        feed(&mut a, &enc::op_status(2, 10, 3, 2, 2), T0);
+        assert_eq!(a.sil_type, 1);
+        apply_external(&mut a, &sbs, T0 + 4000, T0 + 4000);
+        assert_eq!(a.sil_type, 3);
+        feed(&mut a, &ts(2), T0 + 8000);
+        assert_eq!(a.sil_type, 0);
+        // a BaseStation position, then version 0 position messages
+        let mut a = Aircraft::new(3, T0);
+        apply_external(&mut a, &sbs, T0, T0);
+        feed(&mut a, &enc::airborne_position(3, 45.7, 9.25, 36000, false, 11), T0 + 4000);
+        assert_eq!(a.sil_type, 0);
+        // version 1 status messages alone
+        let mut a = Aircraft::new(4, T0);
+        let v1 = (me(enc::op_status(4, 10, 3, 2, 2)) & !(7 << 13)) | 1 << 13;
+        feed(&mut a, &enc::raw_es(17, 5, 4, v1), T0);
+        assert_eq!((a.version, a.sil.get(T0), a.sil_type), (1, Some(3), 0));
+        // stated per hour or per sample: target state messages change nothing
+        let mut a = Aircraft::new(5, T0);
+        feed(&mut a, &enc::op_status(5, 10, 3, 2, 2), T0);
+        feed(&mut a, &ts(5), T0 + 6000);
+        assert_eq!(a.sil_type, 1);
+        let mut a = Aircraft::new(6, T0);
+        feed(&mut a, &enc::raw_es(17, 5, 6, me(enc::op_status(6, 10, 3, 2, 2)) | 1 << 1), T0);
+        assert_eq!(a.sil_type, 2);
+        feed(&mut a, &ts(6), T0 + 6000);
+        assert_eq!(a.sil_type, 2);
     }
 
     #[test]
