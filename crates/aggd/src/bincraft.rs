@@ -179,7 +179,7 @@ pub fn record(a: &mut Aircraft, now: Ms, out: &mut Vec<u8>) {
     f!(gva, 76, 0, |v| b72 |= (v & 3) << 2);
     f!(sda, 76, 1, |v| b72 |= (v & 3) << 4);
     if a.version >= 1 {
-        b72 |= (a.nic_a as u8) << 6 | (a.nic_c as u8) << 7;
+        b72 |= (a.nic_a_now(now) as u8) << 6 | (a.nic_c as u8) << 7;
         r.bit(75, 2, true);
         r.bit(75, 3, a.pos_surface);
     }

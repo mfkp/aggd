@@ -204,6 +204,8 @@ pub struct Aircraft {
     pub adsr_version: i8,
     pub tisb_version: i8,
     pub nic_a: bool,
+    /// when a status message last stated NIC supplement-A
+    pub nic_a_t: Ms,
     pub nic_c: bool,
     pub hrd_magnetic: bool,
     pub track_not_heading: bool,
@@ -378,6 +380,7 @@ impl Aircraft {
             adsr_version: -1,
             tisb_version: -1,
             nic_a: false,
+            nic_a_t: 0,
             nic_c: false,
             hrd_magnetic: false,
             track_not_heading: true,
@@ -720,6 +723,15 @@ impl Aircraft {
         (self.category != 0 && now.saturating_sub(self.category_t) <= CATEGORY_TTL).then_some(self.category)
     }
 
+    /// NIC supplement-A, while the status message that stated it is
+    /// current. Measured on readsb: position messages every second whose
+    /// integrity depends on it (type 11 with supplement-B, version 2)
+    /// read as nic 9 / rc 75 until 60 s after the last status message
+    /// and as 8 / 186 from 61 s, the version still shown (on two runs).
+    pub fn nic_a_now(&self, now: Ms) -> bool {
+        self.nic_a && now.saturating_sub(self.nic_a_t) <= FIELD_TTL
+    }
+
     /// The ADS-B version to show, if any.
     pub fn version_shown(&self, now: Ms) -> Option<i8> {
         if self.version < 0 {
@@ -1000,6 +1012,7 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
     }
     if let Some(v) = op.nic_a {
         a.nic_a = v;
+        a.nic_a_t = now;
     }
     if let Some(v) = op.nic_c {
         a.nic_c = v;
@@ -1143,7 +1156,7 @@ fn adopt(a: &mut Aircraft, lat: f64, lon: f64, c: &Cpr, src: Source, now: Ms, rx
         a.calc_track.t = now;
         a.calc_track.src = src;
     }
-    let (nic, rc) = modes::nic_rc(c, a.version.max(0) as u8, a.nic_a, a.nic_c);
+    let (nic, rc) = modes::nic_rc(c, a.version.max(0) as u8, a.nic_a_now(now), a.nic_c);
     a.nic = nic;
     a.rc = rc;
     a.pos_rx = rx;
@@ -2562,6 +2575,32 @@ mod tests {
         assert_eq!(b.alt_geom.get(T0 + 60_000), Some(31_725));
         apply_external(&mut b, &line(62), T0 + 62_000, T0 + 62_000);
         assert_eq!(b.alt_geom.get(T0 + 62_000), Some(31_725), "the difference has lapsed");
+    }
+
+    #[test]
+    fn nic_supplement_a_lasts_a_minute_after_the_status_message() {
+        // type 11 with supplement-B set, version 2: 9 / 75 with
+        // supplement-A, 8 / 186 without
+        let nic_b = |f: [u8; 14]| {
+            let mut me = [0u8; 8];
+            me[1..].copy_from_slice(&f[4..11]);
+            me[1] |= 1;
+            enc::raw_es(17, 5, 1, u64::from_be_bytes(me))
+        };
+        let mut a = Aircraft::new(1, T0);
+        for sec in 0..=100u64 {
+            let t = T0 + sec * 1000;
+            if sec % 5 == 0 && sec <= 30 {
+                feed(&mut a, &enc::op_status(1, 10, 3, 2, 2), t);
+            }
+            feed(&mut a, &nic_b(enc::airborne_position(1, 45.6 + sec as f64 * 3e-4, 9.25, 36000, sec % 2 == 1, 11)), t);
+            match sec {
+                30 | 90 => assert_eq!((a.nic, a.rc), (9, 75), "{sec} s"),
+                91 | 100 => assert_eq!((a.nic, a.rc), (8, 186), "{sec} s"),
+                _ => {}
+            }
+        }
+        assert_eq!(a.version_shown(T0 + 100_000), Some(2));
     }
 
     #[test]
