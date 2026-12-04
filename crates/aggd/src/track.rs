@@ -926,7 +926,14 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
             if a.track_not_heading {
                 a.track.accept(h, src, now);
             } else if a.hrd_magnetic {
-                a.mag_heading.accept(h, src, now);
+                // and the true heading follows from it as in the air
+                // (readsb: a surface heading of 90.0 magnetic at 45.63 N
+                // 8.72 E was 93.6 true; on live traffic 236.25 was 250.17
+                // on a2a219, 5 of 5 sampled on the ground)
+                if a.mag_heading.accept(h, src, now) && a.pos.valid(now) {
+                    let d = crate::geomag::lookup(a.pos.v.0, a.pos.v.1);
+                    a.true_heading.accept((h + d).rem_euclid(360.0), src, now);
+                }
             } else {
                 a.true_heading.accept(h, src, now);
             }
@@ -2740,6 +2747,32 @@ mod tests {
         assert_eq!(a.sil_type, 2);
         feed(&mut a, &ts(6), T0 + 6000);
         assert_eq!(a.sil_type, 2);
+    }
+
+    #[test]
+    fn a_magnetic_heading_on_the_ground_gives_the_true_one() {
+        // as probed on readsb: placed in the air, then on the ground at
+        // 45.63 N 8.72 E, its surface status saying the heading it sends
+        // is magnetic: 90.0 magnetic, 93.6 true, and no calc_track
+        let status = 31u64 << 51 | 1 << 48 | 2 << 13 | 1 << 3 | 1 << 2;
+        let mut a = Aircraft::new(1, T0);
+        feed(&mut a, &enc::airborne_position(1, 45.63, 8.72, 1000, false, 11), T0);
+        feed(&mut a, &enc::airborne_position(1, 45.63, 8.72, 1000, true, 11), T0 + 500);
+        feed(&mut a, &enc::raw_es(17, 4, 1, status), T0 + 1000);
+        assert!(a.hrd_magnetic && !a.track_not_heading);
+        let mut t = T0 + 2000;
+        for i in 0..6 {
+            feed(&mut a, &enc::surface_position(1, 45.63, 8.72, 12.0, 90.0, i % 2 == 1), t);
+            t += 1000;
+        }
+        assert!(a.on_ground(t) && a.pos_valid(t));
+        assert_eq!(a.mag_heading.get(t), Some(90.0));
+        let (th, _) = a.true_heading_at(t).expect("a true heading");
+        assert!((th - 93.6).abs() < 0.06, "{th}");
+        let v = crate::json::View { now: t, reg: None, receiver_count: false, site: None, long_db: false };
+        let mut o = String::new();
+        crate::json::aircraft(&mut o, &a, &v, None);
+        assert!(o.contains("\"true_heading\":93.6") && !o.contains("calc_track"), "{o}");
     }
 
     #[test]
