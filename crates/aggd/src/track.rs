@@ -810,8 +810,24 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
         // its first message; a transponder's own squitters count once
         // they have given a position
         if let Some(t) = m.addr_type {
-            a.addr_type = t;
-            a.addr_type_t = now;
+            // But a rebroadcast (TIS-B, ADS-R) of an aircraft whose own
+            // position is current leaves it what it is: its own position
+            // decides, as below, or 90 s without one. Measured on readsb,
+            // its own squitters every second with rebroadcast positions or
+            // velocities every second beside them: adsb_icao and its
+            // version throughout; when its own stopped, tisb_icao or
+            // adsr_icao once a rebroadcast position was taken (15 s on),
+            // and with rebroadcast velocities alone tisb_icao 91 s on, the
+            // version gone, as any message finds it then.
+            let own = a.addr_type == AddrType::AdsbIcao && a.adsb_pos != 0;
+            let rebroadcast = matches!(m.source, Source::Tisb | Source::Adsr);
+            if !(rebroadcast && own && now.saturating_sub(a.adsb_pos) <= ES_TTL) {
+                if rebroadcast && own {
+                    a.version = -1;
+                }
+                a.addr_type = t;
+                a.addr_type_t = now;
+            }
         }
     }
     if matches!(m.df, 17 | 18) {
@@ -2773,6 +2789,65 @@ mod tests {
         let mut o = String::new();
         crate::json::aircraft(&mut o, &a, &v, None);
         assert!(o.contains("\"true_heading\":93.6") && !o.contains("calc_track"), "{o}");
+    }
+
+    #[test]
+    fn a_rebroadcast_leaves_an_aircraft_its_kind_while_its_own_position_is_current() {
+        // as probed on readsb: its own squitters every second until 40 s,
+        // rebroadcasts of it every second from 10 s
+        let df18 = |f: [u8; 14], cf: u8| {
+            let mut b = [0u8; 8];
+            b[1..].copy_from_slice(&f[4..11]);
+            enc::raw_es(18, cf, 1, u64::from_be_bytes(b))
+        };
+        let shown = |a: &Aircraft, t: Ms| (crate::json::type_str(a, t), a.version_shown(t));
+        // rebroadcast positions (TIS-B, ADS-R), a little off its own
+        for (cf, kind) in [(2u8, "tisb_icao"), (6, "adsr_icao")] {
+            let mut a = Aircraft::new(1, T0);
+            for sec in 0..=70u64 {
+                let t = T0 + sec * 1000;
+                if sec <= 40 {
+                    feed(&mut a, &enc::airborne_position(1, 45.5, 9.25, 36000, sec % 2 == 1, 11), t);
+                    feed(&mut a, &enc::velocity(1, 440.0, 250.0, 0, None), t + 100);
+                    if sec % 5 == 0 {
+                        feed(&mut a, &enc::op_status(1, 10, 3, 2, 2), t + 200);
+                    }
+                }
+                if sec >= 10 {
+                    feed(&mut a, &df18(enc::airborne_position(1, 45.502, 9.25, 36000, sec % 2 == 1, 11), cf), t + 300);
+                }
+                let at = t + 400;
+                match sec {
+                    10 | 25 | 40 | 54 => assert_eq!(shown(&a, at), ("adsb_icao", Some(2)), "{kind} {sec} s"),
+                    56 | 70 => {
+                        assert_eq!(shown(&a, at), (kind, Some(2)), "{kind} {sec} s");
+                        assert!((a.pos.v.0 - 45.502).abs() < 1e-3);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // rebroadcast velocities alone: the kind lapses 90 s after its
+        // own last position, the version with it
+        let mut a = Aircraft::new(1, T0);
+        for sec in 0..=140u64 {
+            let t = T0 + sec * 1000;
+            if sec <= 40 {
+                feed(&mut a, &enc::airborne_position(1, 45.5, 9.25, 36000, sec % 2 == 1, 11), t);
+                if sec % 5 == 0 {
+                    feed(&mut a, &enc::op_status(1, 10, 3, 2, 2), t + 200);
+                }
+            }
+            if sec >= 10 {
+                feed(&mut a, &df18(enc::velocity(1, 440.0, 250.0, 0, None), 2), t + 300);
+            }
+            let at = t + 400;
+            match sec {
+                20 | 60 | 129 => assert_eq!(shown(&a, at), ("adsb_icao", Some(2)), "{sec} s"),
+                131 | 140 => assert_eq!(shown(&a, at), ("tisb_icao", None), "{sec} s"),
+                _ => {}
+            }
+        }
     }
 
     #[test]
