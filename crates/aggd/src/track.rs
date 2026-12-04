@@ -1264,6 +1264,8 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
 
     let mut fix: Option<(f64, f64)> = None;
     let mut global = false;
+    // read against where it was, from one message alone
+    let mut local = false;
     if let Some(o) = other.c {
         if o.surface == c.surface && now.saturating_sub(other.t) <= window {
             let (e, d) = if c.odd { (o, *c) } else { (*c, o) };
@@ -1290,6 +1292,7 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
     if fix.is_none() && have_pos {
         global = false;
         fix = cpr::local(c.lat, c.lon, c.odd, c.surface, a.pos.v.0, a.pos.v.1);
+        local = true;
     }
     let Some((mut lat, mut lon)) = fix else { return Pos::None };
 
@@ -1304,7 +1307,7 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
         let reach = reach_m(a, c.surface, now, dt);
         if dist_m(a.pos.v.0, a.pos.v.1, lat, lon) > reach {
             if let Some((l, o)) = cpr::local(c.lat, c.lon, c.odd, c.surface, a.pos.v.0, a.pos.v.1).filter(|&(l, o)| dist_m(a.pos.v.0, a.pos.v.1, l, o) <= reach) {
-                (lat, lon, global) = (l, o, false);
+                (lat, lon, global, local) = (l, o, false, true);
             }
         }
     }
@@ -1402,7 +1405,20 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
         return Pos::None;
     }
     let fresh = a.restarted || a.pos.src == Source::Invalid || a.pos.src < Source::Tisb;
+    let (ref_nic, ref_rc) = (a.nic, a.rc);
     adopt(a, lat, lon, c, src, now, rx);
+    if local {
+        // A position read against the one before is no better than it.
+        // Measured on readsb, single messages each read against the place
+        // before: after a pair at nic 8 / rc 186, type 9 messages (11 / 8
+        // by their type) read as 8 / 8; after a pair at 11 / 8, type 11
+        // (8 / 186) as 8 / 8 and type 12 (7 / 371) as 7 / 8; after a
+        // BaseStation position (0 / 0), type 11 as 0 / 0; every one of
+        // them, the place moving with each. A pair gives its own again.
+        // Each of the two is the lesser of the message's and the place's.
+        a.nic = a.nic.min(ref_nic);
+        a.rc = a.rc.min(ref_rc);
+    }
     if fresh {
         a.pos_globals = 0;
     }
@@ -2601,6 +2617,63 @@ mod tests {
             }
         }
         assert_eq!(a.version_shown(T0 + 100_000), Some(2));
+    }
+
+    #[test]
+    fn a_single_message_is_no_better_than_the_place_it_is_read_against() {
+        // as probed on readsb: a pair of type 11 (8 / 186), then type 9
+        // messages alone (11 / 8 by their type), long after the pair
+        let mut a = Aircraft::new(1, T0);
+        for sec in 0..=80u64 {
+            let t = T0 + sec * 1000;
+            let lat = 45.5 + 5e-4 * sec as f64;
+            feed(&mut a, &enc::velocity(1, 440.0, 250.0, 0, None), t);
+            if sec == 3 || sec == 5 {
+                feed(&mut a, &enc::airborne_position(1, lat, 9.25, 36000, false, 11), t + 100);
+                feed(&mut a, &enc::airborne_position(1, lat, 9.25, 36000, true, 11), t + 200);
+                assert_eq!((a.nic, a.rc), (8, 186));
+            }
+            if (40..=64).contains(&sec) && sec % 2 == 0 {
+                let r = feed(&mut a, &enc::airborne_position(1, lat, 9.25, 36000, true, 9), t + 100);
+                assert_eq!(r.pos, Pos::New, "{sec} s");
+                assert!((a.pos.v.0 - lat).abs() < 1e-4);
+                assert_eq!((a.nic, a.rc), (8, 8), "{sec} s");
+            }
+            if sec == 70 {
+                feed(&mut a, &enc::airborne_position(1, lat, 9.25, 36000, false, 9), t + 100);
+                feed(&mut a, &enc::airborne_position(1, lat, 9.25, 36000, true, 9), t + 200);
+                assert_eq!((a.nic, a.rc), (11, 8), "a pair gives its own");
+            }
+        }
+        // after a pair at 11 / 8, worse messages alone: 8 / 8 and 7 / 8
+        for (tc, want) in [(11u8, (8, 8)), (12, (7, 8))] {
+            let mut c = Aircraft::new(3, T0);
+            for sec in 0..=50u64 {
+                let t = T0 + sec * 1000;
+                let lat = 45.9 + 5e-4 * sec as f64;
+                feed(&mut c, &enc::velocity(3, 440.0, 250.0, 0, None), t);
+                if sec == 3 || sec == 5 {
+                    feed(&mut c, &enc::airborne_position(3, lat, 9.25, 36000, false, 9), t + 100);
+                    feed(&mut c, &enc::airborne_position(3, lat, 9.25, 36000, true, 9), t + 200);
+                    assert_eq!((c.nic, c.rc), (11, 8));
+                }
+                if sec >= 40 && sec % 2 == 0 {
+                    assert_eq!(feed(&mut c, &enc::airborne_position(3, lat, 9.25, 36000, true, tc), t + 100).pos, Pos::New);
+                    assert_eq!((c.nic, c.rc), want, "type {tc}, {sec} s");
+                }
+            }
+        }
+        // read against a BaseStation position: 0 / 0, the place moving
+        let mut b = Aircraft::new(2, T0);
+        let sbs = External { source: Source::Sbs, pos: Some((45.7, 9.25)), ..Default::default() };
+        apply_external(&mut b, &sbs, T0, T0);
+        for i in 1..=5u64 {
+            let lat = 45.7 + 6e-4 * i as f64;
+            let r = feed(&mut b, &enc::airborne_position(2, lat, 9.25, 36000, true, 11), T0 + 2000 * i);
+            assert_eq!(r.pos, Pos::New);
+            assert!((b.pos.v.0 - lat).abs() < 1e-4);
+            assert_eq!((b.nic, b.rc), (0, 0), "message {i}");
+        }
     }
 
     #[test]
