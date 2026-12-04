@@ -89,7 +89,7 @@ impl Rec {
 pub fn record(a: &mut Aircraft, now: Ms, out: &mut Vec<u8>) {
     let mut r = Rec([0; STRIDE]);
     r.i32(0, (a.addr & 0x1FF_FFFF) as i32);
-    let pos = a.pos.valid(now);
+    let pos = a.pos_shown(now);
     if pos {
         r.i32(1, (a.pos.age_s(now) * 10.0) as i32);
         r.i32(2, (a.pos.v.1 * 1e6).round() as i32);
@@ -241,7 +241,7 @@ pub fn whole(ctx: &Ctx, now: Ms) -> Vec<u8> {
             if !json::listed(a, now, ctx.cfg.list_window_ms) {
                 continue;
             }
-            with_pos += a.pos.valid(now) as u32;
+            with_pos += a.pos_shown(now) as u32;
             record(a, now, &mut body);
         }
     }
@@ -262,7 +262,7 @@ pub fn tiles(ctx: &Ctx, now: Ms) -> (HashMap<u16, Vec<u8>>, HashMap<u16, Vec<u8>
         let mut s = s.lock();
         messages += s.messages;
         for a in s.map.values_mut() {
-            if !a.pos.valid(now) || !json::listed(a, now, ctx.cfg.list_window_ms) {
+            if !a.pos_shown(now) || !json::listed(a, now, ctx.cfg.list_window_ms) {
                 continue;
             }
             with_pos += 1;
