@@ -778,8 +778,9 @@ fn parse_sbs(line: &str, proto: Proto) -> Option<(u32, External)> {
     e.alert = get(18).map(|s| s != "0");
     e.spi = get(20).map(|s| s != "0");
     e.ground = get(21).map(|s| s != "0");
-    // ADS-C reports arrive late; the line says when the position was true
-    if proto == Proto::SbsInJaero {
+    // The line says when the position was true: ADS-C reports arrive
+    // late, BaseStation and MLAT positions a few seconds late.
+    if matches!(proto, Proto::SbsInJaero | Proto::SbsIn | Proto::SbsInMlat) {
         e.time = sbs_parse_time(f[6], f[7]);
     }
     Some((addr, e))
@@ -816,6 +817,22 @@ fn uat_line(ctx: &Ctx, line: &str, out: &mut Out) {
     }
 }
 
+/// Readsb dates a BaseStation or MLAT line by the time it states, while
+/// that is in the past and less than this old, and by when it came
+/// otherwise. Measured with tools/parity_probe.py: lines stated 4 s to
+/// 1,190 s old were shown with seen_pos that old, lines 1,200 and 1,500 s
+/// old or 3 s ahead with seen_pos from when they came.
+const STATED_MAX: Ms = 1_200_000;
+
+/// The time a line's data was true: what it states, when that counts.
+fn stated_time(stated: Option<Ms>, wall: Ms, proto: Proto) -> Ms {
+    let limit = if proto == Proto::SbsInJaero { track::JAERO_TTL.load(Ordering::Relaxed) } else { STATED_MAX };
+    match stated {
+        Some(t) if t <= wall && wall - t < limit => t,
+        _ => wall,
+    }
+}
+
 /// Read BaseStation lines: solved positions from MLAT, JAERO or another feed.
 pub async fn sbs_ingest(ctx: Arc<Ctx>, s: TcpStream, proto: Proto, local: bool) {
     let peer = s.peer_addr().map(|p| p.ip()).unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
@@ -843,11 +860,7 @@ pub async fn sbs_ingest(ctx: Arc<Ctx>, s: TcpStream, proto: Proto, local: bool) 
         }
         let Some((addr, e)) = parse_sbs(&line, proto) else { continue };
         let wall = now_ms();
-        // a stated time counts when it is in the recent past
-        let now = match e.time {
-            Some(t) if t <= wall && wall - t < track::JAERO_TTL.load(Ordering::Relaxed) => t,
-            _ => wall,
-        };
+        let now = stated_time(e.time, wall, proto);
         ctx.stats.sbs.fetch_add(1, Ordering::Relaxed);
         {
             let mut shard = ctx.store.shard(addr).lock();
@@ -1089,6 +1102,20 @@ mod tests {
     fn sbs_time_is_utc() {
         assert_eq!(sbs_time(1_794_829_573_267), "2026/11/16,11:46:13.267");
         assert_eq!(sbs_parse_time("2026/11/16", "11:46:13.267"), Some(1_794_829_573_267));
+    }
+
+    #[test]
+    fn a_line_is_dated_by_the_time_it_states() {
+        let line = "MSG,3,1,1,4CA123,1,2026/11/16,11:46:13.267,2026/11/16,11:46:13.267,,35000,450,90,45.5,9.25,,,,,,0";
+        for proto in [Proto::SbsIn, Proto::SbsInMlat, Proto::SbsInJaero] {
+            assert_eq!(parse_sbs(line, proto).unwrap().1.time, Some(1_794_829_573_267));
+        }
+        let t = 1_794_829_573_267;
+        assert_eq!(stated_time(Some(t), t + 4_000, Proto::SbsIn), t);
+        assert_eq!(stated_time(Some(t), t + 1_190_000, Proto::SbsInMlat), t);
+        assert_eq!(stated_time(Some(t), t + 1_200_000, Proto::SbsIn), t + 1_200_000);
+        assert_eq!(stated_time(Some(t + 3_000), t, Proto::SbsIn), t, "ahead: when it came");
+        assert_eq!(stated_time(Some(t), t + 1_500_000, Proto::SbsInJaero), t, "ADS-C keeps its own limit");
         assert_eq!(sbs_parse_time("2024/02/29", "00:00:00.000"), Some(1_709_164_800_000));
         assert_eq!(sbs_parse_time("garbage", "11:46:13"), None);
     }
