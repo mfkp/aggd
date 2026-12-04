@@ -468,12 +468,39 @@ pub fn listed(a: &Aircraft, now: Ms, window: Ms) -> bool {
     // one message alone is as likely noise as an aircraft
     // (a position solved elsewhere is not noise: readsb lists an aircraft
     // on its first MLAT result or ADS-C report)
-    (a.messages >= 2 && now.saturating_sub(a.checked) <= window) || (matches!(a.pos.src, Source::Jaero | Source::Mlat) && a.pos.valid(now))
+    // Nor is a BaseStation line: readsb lists the aircraft on the first,
+    // with a position or without, or with no field at all (an empty
+    // MSG,8), and counts each line in messages; the position of the first
+    // it does not show.
+    ((a.messages >= 2 || a.sbs_fed) && now.saturating_sub(a.checked) <= window) || (matches!(a.pos.src, Source::Jaero | Source::Mlat) && a.pos.valid(now))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_basestation_line_lists_an_aircraft() {
+        // as probed on readsb: listed on its first line, with a position,
+        // without one, or with nothing in it
+        let t = 1_800_000_000_000;
+        for e in [
+            crate::track::External { source: Source::Sbs, pos: Some((45.1, 9.0)), alt_baro: Some(30000), ..Default::default() },
+            crate::track::External { source: Source::Sbs, alt_baro: Some(30000), callsign: Some(*b"LONE4   "), ..Default::default() },
+            crate::track::External { source: Source::Sbs, ..Default::default() },
+        ] {
+            let mut a = Aircraft::new(1, t);
+            crate::track::apply_external(&mut a, &e, t, t);
+            assert!(listed(&a, t + 1000, 60_000));
+            assert_eq!(a.messages, 1);
+            assert!(!listed(&a, t + 61_000, 60_000), "and goes as any other");
+        }
+        // one reply from a transponder alone is still not enough
+        let mut a = Aircraft::new(2, t);
+        let m = modes::decode(&modes::encode::df11(2, false), |_| true).unwrap();
+        crate::track::apply(&mut a, &m, 100, t, 1, None, 0);
+        assert!(!listed(&a, t + 1000, 60_000));
+    }
 
     #[test]
     fn acas_report_as_seen_on_a_live_network() {

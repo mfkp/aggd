@@ -222,6 +222,8 @@ pub struct Aircraft {
     pub direct: Ms,
     /// when it was first heard
     pub created: Ms,
+    /// a BaseStation feed (sbs_in) has described it
+    pub sbs_fed: bool,
     /// its own squitters currently count it as an ADS-B aircraft: set by a
     /// decoded position, cleared by a squitter that finds none current
     pub adsb_pos: Ms,
@@ -392,6 +394,7 @@ impl Aircraft {
             es_seen: 0,
             direct: 0,
             created: now,
+            sbs_fed: false,
             adsb_pos: 0,
             ver_t: 0,
             gps_lost: 0,
@@ -1616,6 +1619,7 @@ pub fn apply_external(a: &mut Aircraft, e: &External, now: Ms, wall: Ms) -> Pos 
     a.checked = a.seen;
     a.messages = a.messages.wrapping_add(1);
     let src = e.source;
+    a.sbs_fed |= src == Source::Sbs;
     if let Some(v) = e.alt_baro {
         if a.alt_baro.accept(v, src, now) && e.alt_geom.is_none() {
             geom_from_delta(a, v, src, now);
