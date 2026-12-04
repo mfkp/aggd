@@ -34,6 +34,15 @@ pub const JAERO_AFTER: Ms = 300_000;
 /// ADS-C report; one heard no other way keeps the kind).
 pub const MLAT_TYPE_TTL: Ms = 45_000;
 pub const JAERO_TYPE_TTL: Ms = 90_000;
+/// The emitter category is shown for 37 minutes after the identification
+/// message that stated it. Measured on readsb: it went exactly 2,220 s
+/// after the last identification in 4 of 4 histories, whatever else kept
+/// the aircraft listed (BaseStation lines every 2 or 5 s, Mode S replies
+/// every 20 s, a velocity or position squitter); an identification at
+/// 120 s moved that to 2,340 s. On live ghost-fed aircraft, 119 of 120
+/// that readsb showed with a category had had a message of their own in
+/// the last 45 minutes, and 119 of 120 shown without one had not in 15.
+pub const CATEGORY_TTL: Ms = 2_220_000;
 /// Even and odd position messages pair up within a window that depends
 /// on how far the aircraft can have gone. Measured on readsb with pairs
 /// a set time apart: half a minute for an aircraft whose ground speed
@@ -180,6 +189,8 @@ pub struct Aircraft {
     pub sbs_callsign: [u8; 8],
     pub emergency: F<u8>,
     pub category: u8,
+    /// when an identification message last stated the category
+    pub category_t: Ms,
     pub ground: F<bool>,
     pub nav_qnh: F<f32>,
     pub nav_alt_mcp: F<u32>,
@@ -354,6 +365,7 @@ impl Aircraft {
             sbs_callsign: [0; 8],
             emergency: F::default(),
             category: 0,
+            category_t: 0,
             ground: F::default(),
             nav_qnh: F::default(),
             nav_alt_mcp: F::default(),
@@ -702,6 +714,12 @@ impl Aircraft {
         Some(w)
     }
 
+    /// The emitter category to show, if any: until `CATEGORY_TTL` after
+    /// the identification message that stated it.
+    pub fn category_shown(&self, now: Ms) -> Option<u8> {
+        (self.category != 0 && now.saturating_sub(self.category_t) <= CATEGORY_TTL).then_some(self.category)
+    }
+
     /// The ADS-B version to show, if any.
     pub fn version_shown(&self, now: Ms) -> Option<i8> {
         if self.version < 0 {
@@ -937,6 +955,7 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
     }
     if let Some(c) = m.category {
         a.category = c;
+        a.category_t = now;
     }
     if let Some(v) = m.emergency {
         a.emergency.accept(v, src, now);
@@ -1619,7 +1638,9 @@ pub fn apply_uat(a: &mut Aircraft, u: &modes::uat::Uat, now: Ms) -> Pos {
             a.callsign.accept(c, src, now);
         }
         if let Some(c) = u.category {
+            // (the same lifetime as an extended squitter's; not probed)
             a.category = c;
+            a.category_t = now;
         }
     }
     a.ground.accept(u.ground, src, now);
@@ -2449,6 +2470,40 @@ mod tests {
         feed(&mut c, &enc::airborne_position(3, 45.5, 9.25, 35000, false, 11), T0 + 110_000);
         feed(&mut c, &enc::airborne_position(3, 45.5, 9.25, 35000, true, 11), T0 + 110_400);
         assert_eq!(shown(&c, T0 + 110_400), (Some(0), "adsb_icao"));
+    }
+
+    #[test]
+    fn the_category_goes_37_minutes_after_the_identification() {
+        let json = |a: &Aircraft, t: Ms| {
+            let v = crate::json::View { now: t, reg: None, receiver_count: false, site: None, long_db: false };
+            let mut o = String::new();
+            crate::json::aircraft(&mut o, a, &v, None);
+            o
+        };
+        let mut a = Aircraft::new(1, T0);
+        feed(&mut a, &enc::ident(1, b"TEST123 ", 0xA3), T0);
+        // kept listed by a BaseStation feed, a reply and a squitter now
+        // and then: none of them renews it
+        let line = External { source: Source::Sbs, alt_baro: Some(36000), ..Default::default() };
+        let mut t = T0;
+        while t < T0 + 2_300_000 {
+            t += 5_000;
+            apply_external(&mut a, &line, t, t);
+            if t % 600_000 == 0 {
+                feed(&mut a, &enc::df11(1, false), t);
+                feed(&mut a, &enc::velocity(1, 450.0, 90.0, 0, None), t);
+            }
+        }
+        assert_eq!(a.category_shown(T0 + 2_220_000), Some(0xA3));
+        assert!(json(&a, T0 + 2_220_000).contains("\"category\":\"A3\""));
+        assert_eq!(a.category_shown(T0 + 2_221_000), None);
+        assert!(!json(&a, T0 + 2_221_000).contains("category"));
+        // an identification two minutes on moves the end two minutes on
+        let mut b = Aircraft::new(2, T0);
+        feed(&mut b, &enc::ident(2, b"TEST123 ", 0xA3), T0);
+        feed(&mut b, &enc::ident(2, b"TEST123 ", 0xA3), T0 + 120_000);
+        assert_eq!(b.category_shown(T0 + 2_339_000), Some(0xA3));
+        assert_eq!(b.category_shown(T0 + 2_341_000), None);
     }
 
     #[test]

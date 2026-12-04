@@ -194,8 +194,8 @@ pub fn aircraft(o: &mut String, a: &Aircraft, v: &View<'_>, extra: Option<(f64, 
     if let Some(x) = a.emergency.get(now) {
         let _ = write!(o, ",\"emergency\":\"{}\"", EMERGENCY[x as usize & 7]);
     }
-    if a.category != 0 {
-        let _ = write!(o, ",\"category\":\"{:02X}\"", a.category);
+    if let Some(c) = a.category_shown(now) {
+        let _ = write!(o, ",\"category\":\"{c:02X}\"");
     }
     if let Some(x) = a.nav_qnh.get(now) {
         let _ = write!(o, ",\"nav_qnh\":{x:.1}");
