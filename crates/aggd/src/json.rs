@@ -80,6 +80,12 @@ pub fn type_str(a: &Aircraft, now: Ms) -> &'static str {
                 "mode_s"
             }
         }
+        // Named or placed by a BaseStation feed and by nothing since: readsb
+        // shows "other" from the first line, with or without a position
+        // (tools probe, lines with no position and an empty MSG,8). Heard
+        // directly as well, it went to "mode_s" about 46 s after the last
+        // line that placed it.
+        AddrType::Other if still(crate::track::MLAT_TYPE_TTL) => "other",
         _ => "mode_s",
     }
 }

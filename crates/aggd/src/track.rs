@@ -2912,6 +2912,22 @@ mod tests {
     }
 
     #[test]
+    fn an_aircraft_a_feed_names_without_a_place_is_other() {
+        // as net.rs does with a BaseStation line for an unknown aircraft
+        let mut a = Aircraft::new(21, T0);
+        a.addr_type = AddrType::Other;
+        a.addr_type_t = T0;
+        let line = External { source: Source::Sbs, alt_baro: Some(30000), callsign: Some(*b"LONE1   "), ..Default::default() };
+        apply_external(&mut a, &line, T0, T0);
+        assert_eq!(crate::json::type_str(&a, T0 + 30_000), "other");
+        // heard directly too: "other" for a while, then the Mode S aircraft it is
+        feed(&mut a, &enc::df11(21, false), T0 + 10_000);
+        assert_eq!(crate::json::type_str(&a, T0 + 40_000), "other");
+        feed(&mut a, &enc::df11(21, false), T0 + 50_000);
+        assert_eq!(crate::json::type_str(&a, T0 + 50_000), "mode_s");
+    }
+
+    #[test]
     fn an_air_to_air_altitude_needs_saying_twice() {
         let mut a = Aircraft::new(1, T0);
         feed(&mut a, &enc::df0(1, 36000), T0);
