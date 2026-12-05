@@ -18,7 +18,7 @@ start)
   if [ -f $W/ref/aircraft.csv.gz ]; then RDB="--db-file /run/readsb/aircraft.csv.gz --db-file-lt"; ADB="--db-file $W/ref/aircraft.csv.gz --db-file-lt"; fi
   sg docker -c "docker rm -f aggd-soak-ref" >/dev/null 2>&1
   sg docker -c "docker run -d --name aggd-soak-ref --network host -v $W/ref:/run/readsb --entrypoint readsb $IMG --net --net-only --quiet --max-range 20000 --net-connector $HOST,$PORT,beast_in --write-json /run/readsb --write-json-every 1 --json-reliable 1 $RDB" >/dev/null
-  setsid nohup $W/aggd-soak --net-connector $HOST,$PORT,beast_in --http-port 35080 --write-state $W/state --write-globe-history $W/hist $ADB > $W/aggd.log 2>&1 &
+  setsid nohup $W/aggd-soak --net-connector $HOST,$PORT,beast_in --http-port 35080 --write-state $W/state --write-globe-history $W/hist --json-reliable 1 $ADB > $W/aggd.log 2>&1 &
   echo $! > $W/aggd.pid
   setsid nohup bash $HERE/tools/soak.sh log $W > /dev/null 2>&1 &
   echo $! > $W/logger.pid
