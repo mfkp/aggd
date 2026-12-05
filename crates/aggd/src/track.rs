@@ -1209,11 +1209,16 @@ const REL_STEP: Ms = 2_000;
 const REL_MAX: u8 = 4;
 
 /// The reliability of a position just taken at (lat, lon): one for a
-/// fix that does not follow from the position it replaces (none
-/// current, or out of its reach), one more for one that does and is
-/// news (`counts`) more than `REL_STEP` after the last that raised it.
-/// Only what is put out depends on it; decoding goes on from any
-/// position. Call before the position is replaced.
+/// fix that does not follow from the position it replaces (none, or out
+/// of reach of a current one), one more for one that does and is news
+/// (`counts`) more than `REL_STEP` after the last that raised it. A
+/// position gone stale is no measure of the next: the next fix keeps the
+/// reliability it had (readsb, --json-reliable 2: after 70 or 150 s of
+/// silence one BaseStation line or one pair was shown at once, at the
+/// same place or 20 km or the other side of the world away), except on
+/// a record started afresh (`Shard::wake`). Only what is put out depends
+/// on it; decoding goes on from any position. Call before the position
+/// is replaced.
 /// A MLAT result is shown at once (readsb shows the first, alone, and a
 /// MLAT step it takes), as is an ADS-C report.
 fn believe(a: &mut Aircraft, lat: f64, lon: f64, src: Source, surface: bool, now: Ms, counts: bool) {
@@ -1222,12 +1227,12 @@ fn believe(a: &mut Aircraft, lat: f64, lon: f64, src: Source, surface: bool, now
         a.rel_t = now;
         return;
     }
-    let follows = a.rel > 0 && a.pos.valid(now) && {
+    let follows = a.rel > 0 && a.rel_t != 0 && (!a.pos.valid(now) || {
         let dt = now.saturating_sub(a.pos.t) as f64 / 1000.0;
         // a place solved elsewhere is only so exact
         let slack = if a.pos.src < Source::Tisb || src < Source::Tisb { SOLVED_SLACK_M } else { 0.0 };
         dist_m(a.pos.v.0, a.pos.v.1, lat, lon) <= reach_m(a, surface, now, dt) + slack
-    };
+    });
     if !follows {
         a.rel = 1;
         a.rel_t = now;
@@ -1818,9 +1823,10 @@ impl Shard {
             let mut a = Box::new(Aircraft::new(addr, g.seen));
             a.messages = 0;
             a.pos = g.pos;
-            // (it was put out before; readsb shows it as lastPosition)
+            // It was put out before, and readsb shows it as lastPosition;
+            // but the record is new, and its next fix starts over (rel_t 0).
             a.rel = REL_MAX;
-            a.rel_t = g.pos.t;
+            a.rel_t = 0;
             a.nic = g.nic;
             a.rc = g.rc;
             a.last_place = g.last_place;
@@ -2619,6 +2625,30 @@ mod tests {
         let mlat = External { source: Source::Mlat, pos: Some((45.5, 9.25)), addr_type: Some(AddrType::Mlat), ..Default::default() };
         apply_external(&mut m, &mlat, T0, T0);
         assert_eq!(m.rel, REL_MAX, "readsb shows the first MLAT result");
+    }
+
+    /// readsb (tools/parity_probe.py, group S): shown, then silent 70 or
+    /// 150 s, one line or one pair was shown at once, wherever it was.
+    #[test]
+    fn a_silence_keeps_the_belief_a_new_record_does_not() {
+        let line = |lon: f64| External { source: Source::Sbs, pos: Some((45.5, lon)), gs: Some(450.0), addr_type: Some(AddrType::Other), ..Default::default() };
+        let mut a = Aircraft::new(17, T0);
+        for k in [0u64, 3, 6] {
+            apply_external(&mut a, &line(9.25), T0 + k * 1000, T0 + k * 1000);
+        }
+        assert_eq!(a.rel, 3);
+        apply_external(&mut a, &line(9.25), T0 + 76_000, T0 + 76_000);
+        assert!(a.rel >= 3 && a.pos_shown(T0 + 76_000), "the same place after 70 s");
+        apply_external(&mut a, &line(-100.0), T0 + 226_000, T0 + 226_000);
+        assert!(a.rel >= 2 && a.pos.v.1 == -100.0, "anywhere after 150 s");
+        // forgotten and heard again: a new record, which starts over
+        let mut s = Shard::default();
+        s.gone.insert(17, Gone { seen: T0, pos: a.pos, nic: 0, rc: 0, last_place: None, heat_tag: 0, trace: Default::default() });
+        s.wake(17, T0 + 1_300_000);
+        let b = s.map.get_mut(&17).unwrap();
+        assert!(b.pos_reliable(), "its last position is still shown as such");
+        apply_external(b, &line(-100.0), T0 + 1_300_000, T0 + 1_300_000);
+        assert_eq!(b.rel, 1);
     }
 
     #[test]
