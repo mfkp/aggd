@@ -115,7 +115,7 @@ fn callsign(a: &Aircraft, now: Ms) -> Option<String> {
 }
 
 fn filters(q: &Query, a: &Aircraft, now: Ms) -> bool {
-    if q.with_pos && !a.pos.valid(now) {
+    if q.with_pos && !a.pos_shown(now) {
         return false;
     }
     if let Some(s) = q.squawk {
@@ -160,7 +160,7 @@ pub fn query(ctx: &Ctx, qs: &str, now: Ms) -> Result<(Vec<u8>, &'static str), St
         let dist = extra.map_or(0.0, |e| e.0);
         if q.bin {
             let mut rec = Vec::with_capacity(crate::bincraft::STRIDE);
-            with_pos += a.pos.valid(now) as u32;
+            with_pos += a.pos_shown(now) as u32;
             crate::bincraft::record(a, now, &mut rec);
             items.push((dist, rec));
         } else {
@@ -200,7 +200,7 @@ pub fn query(ctx: &Ctx, qs: &str, now: Ms) -> Result<(Vec<u8>, &'static str), St
                     ok = match base {
                         Base::All => true,
                         Base::Circle(lat, lon, r, _) => {
-                            a.pos.valid(now) && {
+                            a.pos_shown(now) && {
                                 let (alat, alon) = a.pos.v;
                                 // cheap latitude test before the trigonometry
                                 (alat - lat).abs() * 60.0 <= *r && {
@@ -211,7 +211,7 @@ pub fn query(ctx: &Ctx, qs: &str, now: Ms) -> Result<(Vec<u8>, &'static str), St
                             }
                         }
                         Base::Box(s, n, w, e) => {
-                            a.pos.valid(now) && {
+                            a.pos_shown(now) && {
                                 let (alat, alon) = a.pos.v;
                                 alat >= *s && alat <= *n && if w <= e { alon >= *w && alon <= *e } else { alon >= *w || alon <= *e }
                             }

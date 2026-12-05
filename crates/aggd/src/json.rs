@@ -163,7 +163,7 @@ pub fn aircraft(o: &mut String, a: &Aircraft, v: &View<'_>, extra: Option<(f64, 
     }
     if let Some(x) = a.track.get(now) {
         let _ = write!(o, ",\"track\":{x:.2}");
-    } else if a.pos.valid(now) && !(a.on_ground(now) && a.true_heading_at(now).is_some()) {
+    } else if a.pos_shown(now) && !(a.on_ground(now) && a.true_heading_at(now).is_some()) {
         // readsb shows one for every placed aircraft that reports no
         // track (not for one on the ground that gives its heading):
         // north until two positions 100 m apart have given it
@@ -213,7 +213,7 @@ pub fn aircraft(o: &mut String, a: &Aircraft, v: &View<'_>, extra: Option<(f64, 
         o.push_str(",\"nav_modes\":");
         nav_modes(o, x);
     }
-    if a.pos.valid(now) {
+    if a.pos_shown(now) {
         let (lat, lon) = a.pos.v;
         let _ = write!(
             o,
@@ -237,7 +237,7 @@ pub fn aircraft(o: &mut String, a: &Aircraft, v: &View<'_>, extra: Option<(f64, 
         if let Some((lat, lon)) = v.reg.and_then(|r| r.reference(a.last_rx)) {
             let _ = write!(o, ",\"rr_lat\":{lat:.1},\"rr_lon\":{lon:.1}");
         }
-        if a.pos.src != Source::Invalid {
+        if a.pos.src != Source::Invalid && a.pos_reliable() {
             let _ = write!(
                 o,
                 ",\"lastPosition\":{{\"lat\":{:.6},\"lon\":{:.6},\"nic\":{},\"rc\":{},\"seen_pos\":{:.3}}}",
@@ -410,7 +410,7 @@ fn by_source(o: &mut String, a: &Aircraft, now: Ms, s: Source, name: &str) {
     f!(nav_alt_fms, "nav_altitude_fms");
     f!(nav_heading, "nav_heading");
     f!(nav_modes, "nav_modes");
-    let p = a.pos.src == s && a.pos.valid(now);
+    let p = a.pos.src == s && a.pos_shown(now);
     put(o, p, "lat");
     put(o, p, "lon");
     put(o, p, "nic");

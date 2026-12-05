@@ -118,6 +118,10 @@ impl<T: Copy> F<T> {
 /// How long a JAERO (ADS-C) datum stays on the map; set from the command line.
 pub static JAERO_TTL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(33 * 60_000);
 
+/// How reliable a position must be to be put out (`--json-reliable`);
+/// set from the command line.
+pub static JSON_RELIABLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+
 #[derive(Clone, Copy, Default)]
 struct CprSlot {
     c: Option<Cpr>,
@@ -234,6 +238,15 @@ pub struct Aircraft {
     /// the track was dropped for messages from elsewhere: the next fix
     /// needs a second to agree before it places the aircraft
     restarted: bool,
+    /// How far the position can be believed (`--json-reliable`): one
+    /// for a first fix, raised by a fix that fits it some seconds after
+    /// the last that raised it, back to one by a fix from somewhere else.
+    pub rel: u8,
+    /// when `rel` was last set
+    rel_t: Ms,
+    /// when an even and an odd message were last heard: decoded, or
+    /// said again unchanged to the receiver that gave the position
+    heard: [u32; 2],
     /// when the position was last backed by a second receiver hearing
     /// the same transmission
     pub pos_confirmed: Ms,
@@ -388,6 +401,9 @@ impl Aircraft {
             outvoted: 0,
             pos_globals: 0,
             restarted: false,
+            rel: 0,
+            rel_t: 0,
+            heard: [0; 2],
             pos_confirmed: 0,
             suspect: None,
             blame_due: ([0; 4], 0),
@@ -588,7 +604,7 @@ impl Aircraft {
             self.start_over();
             return false;
         }
-        adopt(self, s.lat, s.lon, &s.cpr, s.src, now, s.rx);
+        adopt(self, s.lat, s.lon, &s.cpr, s.src, now, s.rx, false);
         self.pos_globals = 1;
         self.pos_confirmed = now;
         self.pos_wit = [(0, 0); 6];
@@ -715,6 +731,29 @@ impl Aircraft {
     /// Whether the position still counts as current.
     pub fn pos_valid(&self, now: Ms) -> bool {
         self.pos.valid(now)
+    }
+
+    /// Whether the position is put out: current, and believed as far as
+    /// `--json-reliable` asks. Decoding goes on from one that is not.
+    #[inline]
+    pub fn pos_shown(&self, now: Ms) -> bool {
+        self.pos.valid(now) && self.pos_reliable()
+    }
+
+    /// Whether the even (0) or odd (1) message was heard since the fix
+    /// that last raised the position's reliability.
+    #[inline]
+    fn heard_since_belief(&self, half: usize) -> bool {
+        (self.heard[half].wrapping_sub(self.rel_t as u32) as i32) > 0
+    }
+
+    /// Whether the position, current or not, had become reliable enough
+    /// to be put out.
+    /// A MLAT result is shown at once (readsb shows the first, alone, and
+    /// a MLAT step it takes), as is an ADS-C report.
+    #[inline]
+    pub fn pos_reliable(&self) -> bool {
+        self.rel as i32 >= JSON_RELIABLE.load(std::sync::atomic::Ordering::Relaxed) || (self.rel > 0 && matches!(self.pos.src, Source::Mlat | Source::Jaero))
     }
 }
 
@@ -1108,9 +1147,11 @@ fn track_from(a: &mut Aircraft, before: Option<(f64, f64)>, lat: f64, lon: f64, 
     }
 }
 
-/// Make (lat, lon) the aircraft's position.
-fn adopt(a: &mut Aircraft, lat: f64, lon: f64, c: &Cpr, src: Source, now: Ms, rx: u64) {
+/// Make (lat, lon) the aircraft's position. `counts`: the fix may
+/// raise its reliability (see `believe`).
+fn adopt(a: &mut Aircraft, lat: f64, lon: f64, c: &Cpr, src: Source, now: Ms, rx: u64, counts: bool) {
     let before = (a.pos.src != Source::Invalid).then_some(a.pos.v);
+    believe(a, lat, lon, src, c.surface, now, counts);
     a.pos.v = (lat, lon);
     a.pos.t = now;
     a.pos.src = src;
@@ -1155,6 +1196,85 @@ fn reach_m(a: &Aircraft, surface: bool, now: Ms, dt: f64) -> f64 {
     speed_kt * 0.5144 * (dt + 1.0) + 150.0
 }
 
+/// A position is believed further only on a fix that is news (an even
+/// and an odd message both heard since the last such fix, or another
+/// line from a feed) more than this long after the fix that last raised
+/// it. Measured on readsb with --json-reliable 2 and readsb-main's globe
+/// options (tools/parity_probe.py): a second pair 1.6 s after the first
+/// never showed the aircraft, 2.4 s and more always did, and exactly 2 s
+/// did 3 times in 10; a single message after the pair, 1.6 to 3.5 s
+/// later, never did, though it decodes; a pair a second was shown from
+/// the fix 2.5 s after the first; BaseStation lines 0.5 to 2.0 s apart
+/// never, 2.5 and 3.0 s apart from the second line.
+const REL_STEP: Ms = 2_000;
+/// The most reliable a position gets (readsb's `--json-reliable` goes to 4).
+const REL_MAX: u8 = 4;
+
+/// The reliability of a position just taken at (lat, lon): one for a
+/// fix that does not follow from the position it replaces (none
+/// current, or out of its reach), one more for one that does and is
+/// news (`counts`) more than `REL_STEP` after the last that raised it.
+/// Only what is put out depends on it; decoding goes on from any
+/// position. Call before the position is replaced.
+/// (A MLAT result or an ADS-C report is counted too, though it is shown
+/// whatever its count: see `pos_reliable`.)
+fn believe(a: &mut Aircraft, lat: f64, lon: f64, src: Source, surface: bool, now: Ms, counts: bool) {
+    let follows = a.rel > 0 && a.pos.valid(now) && {
+        let dt = now.saturating_sub(a.pos.t) as f64 / 1000.0;
+        // a place solved elsewhere is only so exact
+        let slack = if a.pos.src < Source::Tisb || src < Source::Tisb { SOLVED_SLACK_M } else { 0.0 };
+        dist_m(a.pos.v.0, a.pos.v.1, lat, lon) <= reach_m(a, surface, now, dt) + slack
+    };
+    if !follows {
+        a.rel = 1;
+        a.rel_t = now;
+    } else if counts && now.saturating_sub(a.rel_t) > REL_STEP {
+        a.rel = (a.rel + 1).min(REL_MAX);
+        a.rel_t = now;
+    }
+}
+
+/// How long a position holds against BaseStation or MLAT positions it
+/// could not have led to. Measured on readsb with readsb-main's flags
+/// (tools/parity_probe.py): a BaseStation position far off (20 km to the
+/// other side of the world) replaced an established one 35 s after it with
+/// lines every 2 s, 41 s with lines every 5 s, but 15 s with lines every
+/// second; one heard in the aircraft's own ADS-B 42 s after it, lines
+/// every 1 or 2 s; a MLAT result an established MLAT one 15 s after it,
+/// lines every 1 or 3 s; and both replaced a position from one line, not
+/// yet followed by another, 5 s after it.
+const HOLD_ESTABLISHED: Ms = 40_000;
+const HOLD_MLAT: Ms = 15_000;
+const HOLD_NEW: Ms = 5_000;
+
+/// Whether a BaseStation or MLAT position at (lat, lon) is one the
+/// aircraft could not have reached from the current position, which
+/// still holds against it (see the holds above). How far it can have
+/// gone is `reach_m`, half as far again for MLAT. Measured on readsb with
+/// lines every second giving 450 kt: a BaseStation position 0.5 to 3 km
+/// on was taken once it was 250 to 300 m a second from the last, a MLAT
+/// one at 500; a single far line changed nothing; and a refused line did
+/// not renew the position it was refused against.
+fn out_of_reach(a: &Aircraft, lat: f64, lon: f64, src: Source, now: Ms) -> bool {
+    if !a.pos.valid(now) || a.pos.src == Source::Jaero || a.rel == 0 {
+        return false;
+    }
+    let age = now.saturating_sub(a.pos.t);
+    let mlat = src == Source::Mlat || a.pos.src == Source::Mlat;
+    let reach = reach_m(a, false, now, age as f64 / 1000.0) * if mlat { 1.5 } else { 1.0 };
+    if dist_m(a.pos.v.0, a.pos.v.1, lat, lon) <= reach {
+        return false;
+    }
+    let hold = if a.rel < 2 {
+        HOLD_NEW
+    } else if a.pos.src == Source::Mlat {
+        HOLD_MLAT
+    } else {
+        HOLD_ESTABLISHED
+    };
+    age < hold
+}
+
 /// How far a place solved elsewhere (MLAT, a BaseStation feed, ADS-C)
 /// may be from the truth before the aircraft's own word, against it,
 /// needs saying twice. MLAT a few kilometres off is ordinary.
@@ -1193,6 +1313,15 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
         // age here, a parked aircraft's place went stale and a solved
         // position from elsewhere took it over).
         if a.pos.src == src {
+            // Said again to the receiver that gave the position, not
+            // relayed by another: an aircraft standing still is news once
+            // it has said both halves again (readsb: the one message of a
+            // pair said again, 1.6 to 3.5 s on, never showed it).
+            if rx == a.pos_rx {
+                let news = a.heard_since_belief(1 - c.odd as usize);
+                a.heard[c.odd as usize] = now as u32;
+                believe(a, a.pos.v.0, a.pos.v.1, src, c.surface, now, news);
+            }
             a.restarted = false;
             a.pos.t = now;
             // and a message believed once, said again, fits the track
@@ -1217,6 +1346,10 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
     let i = c.odd as usize;
     a.cpr[row].t = now;
     a.cpr[row].slots[i] = CprSlot { c: Some(*c), t: now };
+    // the fix is news: both halves were heard since the last that raised
+    // the position's reliability
+    let mut news = a.heard_since_belief(1 - i);
+    a.heard[i] = now as u32;
     let mut other = a.cpr[row].slots[1 - i];
     let window = if c.surface { PAIR_SURFACE } else { pair_airborne(a, now) };
     let have_pos = !a.restarted && a.pos.src != Source::Invalid && now.saturating_sub(a.pos.t) < 600_000;
@@ -1263,6 +1396,7 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
     // at any airliner's speed is well inside it.
     if fix.is_none() && have_pos {
         global = false;
+        news = false;
         fix = cpr::local(c.lat, c.lon, c.odd, c.surface, a.pos.v.0, a.pos.v.1);
     }
     let Some((mut lat, mut lon)) = fix else { return Pos::None };
@@ -1278,7 +1412,7 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
         let reach = reach_m(a, c.surface, now, dt);
         if dist_m(a.pos.v.0, a.pos.v.1, lat, lon) > reach {
             if let Some((l, o)) = cpr::local(c.lat, c.lon, c.odd, c.surface, a.pos.v.0, a.pos.v.1).filter(|&(l, o)| dist_m(a.pos.v.0, a.pos.v.1, l, o) <= reach) {
-                (lat, lon, global) = (l, o, false);
+                (lat, lon, global, news) = (l, o, false, false);
             }
         }
     }
@@ -1330,7 +1464,7 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
                 // ours is believed at once, and they answer for it.
                 a.suspect = None;
                 a.blame_due = ([a.pos_rx, 0, 0, 0], 1);
-                adopt(a, lat, lon, c, src, now, rx);
+                adopt(a, lat, lon, c, src, now, rx, false);
                 a.pos_confirmed = 0;
                 a.pos_wit = [(0, 0); 6];
                 a.witness(rx, now);
@@ -1376,7 +1510,7 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
         return Pos::None;
     }
     let fresh = a.restarted || a.pos.src == Source::Invalid || a.pos.src < Source::Tisb;
-    adopt(a, lat, lon, c, src, now, rx);
+    adopt(a, lat, lon, c, src, now, rx, news);
     if fresh {
         a.pos_globals = 0;
     }
@@ -1570,9 +1704,14 @@ pub fn apply_external(a: &mut Aircraft, e: &External, now: Ms, wall: Ms) -> Pos 
         return Pos::None;
     }
     let before = (a.pos.src != Source::Invalid && now.saturating_sub(a.pos.t) < FIELD_TTL).then_some(a.pos.v);
-    if !a.pos.accept_after((lat, lon), src, now, STALE) {
+    if src < a.pos.src && now.saturating_sub(a.pos.t) < STALE {
         return Pos::None;
     }
+    if src != Source::Jaero && out_of_reach(a, lat, lon, src, now) {
+        return Pos::None;
+    }
+    believe(a, lat, lon, src, false, now, true);
+    a.pos.accept_after((lat, lon), src, now, STALE);
     track_from(a, before, lat, lon, src, now);
     if src == Source::Sbs {
         // A place from a BaseStation feed says nothing of how good the
@@ -1667,6 +1806,7 @@ pub fn apply_uat(a: &mut Aircraft, u: &modes::uat::Uat, now: Ms) -> Pos {
     if src < a.pos.src && now.saturating_sub(a.pos.t) < STALE {
         return Pos::None;
     }
+    believe(a, lat, lon, src, u.ground, now, true);
     a.pos.v = (lat, lon);
     a.pos.t = now;
     a.pos.src = src;
@@ -1725,6 +1865,9 @@ impl Shard {
             let mut a = Box::new(Aircraft::new(addr, g.seen));
             a.messages = 0;
             a.pos = g.pos;
+            // (it was put out before; readsb shows it as lastPosition)
+            a.rel = REL_MAX;
+            a.rel_t = g.pos.t;
             a.nic = g.nic;
             a.rc = g.rc;
             a.last_place = g.last_place;
@@ -2487,6 +2630,123 @@ mod tests {
         feed(&mut c, &enc::airborne_position(3, 45.5, 9.25, 35000, false, 11), T0 + 110_000);
         feed(&mut c, &enc::airborne_position(3, 45.5, 9.25, 35000, true, 11), T0 + 110_400);
         assert_eq!(shown(&c, T0 + 110_400), (Some(0), "adsb_icao"));
+    }
+
+    /// An even and an odd message 50 ms apart, the fix at `t` + 50.
+    fn pair_at(a: &mut Aircraft, lon: f64, t: Ms) {
+        feed(a, &enc::airborne_position(a.addr, 45.5, lon, 35000, false, 11), t);
+        feed(a, &enc::airborne_position(a.addr, 45.5, lon, 35000, true, 11), t + 50);
+    }
+
+    /// Measured on readsb with --json-reliable 2 (tools/parity_probe.py):
+    /// a second pair 1.6 s after the first did not show the aircraft,
+    /// 2.4 s did; one message after the pair never did; a pair a second
+    /// was shown from its fix 2.5 s on.
+    #[test]
+    fn a_position_is_believed_on_a_new_pair_more_than_two_seconds_on() {
+        let mut a = Aircraft::new(7, T0);
+        pair_at(&mut a, 9.25, T0);
+        assert_eq!(a.rel, 1);
+        assert!(a.pos_valid(T0 + 50) && a.pos_reliable(), "shown at --json-reliable 1");
+        // one message, though it decodes with the old half, is no news
+        feed(&mut a, &enc::airborne_position(7, 45.5, 9.26, 35000, true, 11), T0 + 3_050);
+        assert_eq!((a.rel, a.pos.t), (1, T0 + 3_050));
+        let mut b = Aircraft::new(7, T0);
+        pair_at(&mut b, 9.25, T0);
+        pair_at(&mut b, 9.26, T0 + 2_000);
+        assert_eq!(b.rel, 1, "two seconds on is not enough");
+        let mut c = Aircraft::new(7, T0);
+        pair_at(&mut c, 9.25, T0);
+        pair_at(&mut c, 9.26, T0 + 2_400);
+        assert_eq!(c.rel, 2);
+        // a pair a second: believed with the fix 2.5 s after the first
+        let mut d = Aircraft::new(7, T0);
+        for k in 0..8u64 {
+            let lon = 9.25 + k as f64 * 0.001;
+            feed(&mut d, &enc::airborne_position(7, 45.5, lon, 35000, false, 11), T0 + k * 1000);
+            feed(&mut d, &enc::airborne_position(7, 45.5, lon, 35000, true, 11), T0 + k * 1000 + 500);
+            if k == 2 {
+                assert_eq!(d.rel, 1);
+            }
+        }
+        assert_eq!(d.rel, 3);
+        // the same messages, standing still, count once both are said again
+        let mut e = Aircraft::new(7, T0);
+        pair_at(&mut e, 9.25, T0);
+        feed(&mut e, &enc::airborne_position(7, 45.5, 9.25, 35000, true, 11), T0 + 3_050);
+        assert_eq!(e.rel, 1, "one half said again");
+        feed(&mut e, &enc::airborne_position(7, 45.5, 9.25, 35000, false, 11), T0 + 3_500);
+        assert_eq!(e.rel, 2);
+    }
+
+    #[test]
+    fn a_fix_from_somewhere_else_is_believed_afresh_and_mlat_at_once() {
+        let line = |lon: f64| External { source: Source::Sbs, pos: Some((45.5, lon)), addr_type: Some(AddrType::Other), gs: Some(450.0), ..Default::default() };
+        let mut a = Aircraft::new(8, T0);
+        apply_external(&mut a, &line(9.25), T0, T0);
+        apply_external(&mut a, &line(9.2505), T0 + 2_000, T0 + 2_000);
+        assert_eq!(a.rel, 1, "BaseStation lines two seconds apart");
+        apply_external(&mut a, &line(9.251), T0 + 2_500, T0 + 2_500);
+        assert_eq!(a.rel, 2);
+        // its own messages at the same place carry the belief over
+        pair_at(&mut a, 9.252, T0 + 3_500);
+        assert_eq!((a.pos.src, a.rel), (Source::Adsb, 2));
+        // a place out of reach of the last, once taken, starts over
+        apply_external(&mut a, &line(12.0), T0 + 3_550 + HOLD_ESTABLISHED, T0 + 3_550 + HOLD_ESTABLISHED);
+        assert_eq!((a.pos.v.1, a.rel), (12.0, 1));
+        let mut m = Aircraft::new(9, T0);
+        let mlat = External { source: Source::Mlat, pos: Some((45.5, 9.25)), addr_type: Some(AddrType::Mlat), ..Default::default() };
+        apply_external(&mut m, &mlat, T0, T0);
+        assert!(m.rel == 1 && m.pos_shown(T0), "readsb shows the first MLAT result");
+    }
+
+    /// A line every second (or 5 s) at 450 kt, from `from` s to `to` s at
+    /// (45.5 + `north_km`, 9.25); the times of those that placed it.
+    fn lines(a: &mut Aircraft, src: Source, north_km: f64, from: u64, to: u64, every: u64) -> Vec<u64> {
+        let mut took = Vec::new();
+        for k in (from..=to).step_by(every as usize) {
+            let e = External { source: src, pos: Some((45.5 + north_km / 111.2, 9.25)), gs: Some(450.0), addr_type: Some(if src == Source::Mlat { AddrType::Mlat } else { AddrType::Other }), ..Default::default() };
+            if apply_external(a, &e, T0 + k * 1000, T0 + k * 1000) == Pos::New && (a.pos.v.0 - (45.5 + north_km / 111.2)).abs() < 1e-9 {
+                took.push(k);
+            }
+        }
+        took
+    }
+
+    /// Measured on readsb (tools/parity_probe.py), lines every second
+    /// from 1 s, the step at 20 s.
+    #[test]
+    fn a_feed_position_it_could_not_have_reached_waits() {
+        // a step it can have made at 450 kt is taken as soon as it can
+        let mut a = Aircraft::new(12, T0);
+        lines(&mut a, Source::Sbs, 0.0, 1, 19, 1);
+        assert_eq!(lines(&mut a, Source::Sbs, 2.0, 20, 30, 1)[0], 25, "readsb: 27");
+        let mut m = Aircraft::new(13, T0);
+        lines(&mut m, Source::Mlat, 0.0, 1, 19, 1);
+        assert_eq!(lines(&mut m, Source::Mlat, 2.0, 20, 30, 1)[0], 22, "readsb: 23");
+        // one far line changes nothing, nor renews the position
+        let mut b = Aircraft::new(14, T0);
+        lines(&mut b, Source::Mlat, 0.0, 1, 19, 1);
+        assert!(lines(&mut b, Source::Mlat, 500.0, 20, 20, 1).is_empty());
+        assert_eq!(b.pos.t, T0 + 19_000);
+        // far lines: an established MLAT track holds 15 s, others 40 s
+        assert_eq!(lines(&mut b, Source::Mlat, 500.0, 21, 60, 1)[0], 34, "readsb: 35");
+        let mut c = Aircraft::new(15, T0);
+        lines(&mut c, Source::Sbs, 0.0, 1, 19, 1);
+        assert_eq!(lines(&mut c, Source::Sbs, 500.0, 21, 70, 5)[0], 61, "readsb: 61");
+        // a position from one line holds 5 s
+        let mut d = Aircraft::new(16, T0);
+        lines(&mut d, Source::Sbs, 500.0, 1, 1, 1);
+        assert_eq!(lines(&mut d, Source::Sbs, 0.0, 2, 10, 1)[0], 6, "readsb: 6");
+    }
+
+    #[test]
+    fn a_position_not_believed_is_not_shown_however_current() {
+        let mut a = Aircraft::new(10, T0);
+        a.pos = F { v: (45.5, 9.25), t: T0, src: Source::Adsb, long: false };
+        assert!(a.pos_valid(T0) && !a.pos_shown(T0));
+        a.rel = 1;
+        assert!(a.pos_shown(T0));
     }
 
     #[test]

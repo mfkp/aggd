@@ -849,6 +849,12 @@ pub fn settle(a: &mut Aircraft, now: Ms) {
 /// from 10 s without a position and the second from 15 (gaps of 9 to 14
 /// and of 15 to 200 s in a steady flight).
 pub fn add(a: &mut Aircraft, now: Ms, interval: Ms) {
+    // a position not yet believed is not recorded, nor kept to be
+    // (readsb, --json-reliable 2: one pair, or a far fix first, leaves no
+    // point; a trace starts where the aircraft is first shown)
+    if !a.pos_reliable() {
+        return;
+    }
     let mut point = point_now(a, now);
     let track = a.track.get(now);
     let prev = a.trace_prev.replace(Packed::pack(&point));
@@ -1469,7 +1475,22 @@ mod rule_tests {
         a.alt_baro = F { v: alt, t: T, src: Source::Adsb, long: false };
         a.gs = F { v: 300.0, t: T, src: Source::Adsb, long: false };
         a.track = F { v: 90.0, t: T, src: Source::Adsb, long: false };
+        // (its positions are believed: shown, and so recorded)
+        a.rel = 1;
         a
+    }
+
+    /// readsb (--json-reliable 2): one pair, or a far fix before good
+    /// ones, leaves no point; a trace starts where the aircraft is shown.
+    #[test]
+    fn a_position_not_yet_believed_is_not_recorded() {
+        let mut a = aircraft(30_000);
+        a.rel = 0;
+        hear(&mut a, 0.0, 5.0, 30_000);
+        assert!(a.trace.is_empty() && a.trace_prev.is_none());
+        a.rel = 1;
+        hear(&mut a, 6.0, 6.0, 30_000);
+        assert_eq!(kept(&a).len(), 1);
     }
 
     /// A position every half second from `from` to `to` seconds.

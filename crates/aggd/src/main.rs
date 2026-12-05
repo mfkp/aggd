@@ -219,7 +219,11 @@ struct Cli {
     write_json_globe_index: bool,
     #[arg(long, hide = true)]
     max_range: Option<f64>,
-    #[arg(long, hide = true)]
+    /// How reliable a position must be before it is put out (JSON, API,
+    /// binCraft, traces): 1 shows the first fix, 2 waits for a second
+    /// that fits it a few seconds later; -1 or 0 shows every fix.
+    /// Default 1, or 2 with --write-globe-history (as readsb).
+    #[arg(long, allow_negative_numbers = true)]
     json_reliable: Option<i32>,
     #[arg(long, hide = true)]
     net_heartbeat: Option<f64>,
@@ -346,7 +350,7 @@ impl Ctx {
                 if !json::listed(a, now, self.cfg.list_window_ms) {
                     continue;
                 }
-                if a.pos.valid(now) {
+                if a.pos_shown(now) {
                     with += 1;
                 } else {
                     without += 1;
@@ -540,6 +544,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         },
     };
     track::JAERO_TTL.store((cli.jaero_timeout * 60_000.0) as u64, Ordering::Relaxed);
+    // readsb's default, which its globe options raise to 2 (`--help`)
+    let globe = cli.write_globe_history.is_some() || cli.write_json_globe_index;
+    track::JSON_RELIABLE.store(cli.json_reliable.unwrap_or(if globe { 2 } else { 1 }).min(4), Ordering::Relaxed);
     let cfg = Config {
         site: cli.lat.zip(cli.lon),
         reduce_interval_ms: (cli.net_beast_reduce_interval * 1000.0) as Ms,

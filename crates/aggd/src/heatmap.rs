@@ -53,7 +53,7 @@ impl Heatmap {
         for s in ctx.store.shards() {
             let mut s = s.lock();
             for a in s.map.values_mut() {
-                if !a.pos.valid(now) || !json::listed(a, now, ctx.cfg.list_window_ms) {
+                if !a.pos_shown(now) || !json::listed(a, now, ctx.cfg.list_window_ms) {
                     continue;
                 }
                 let kind = match json::type_str(a, now) {
