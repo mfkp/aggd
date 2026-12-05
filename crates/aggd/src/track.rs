@@ -1647,43 +1647,38 @@ pub struct External {
     pub time: Option<Ms>,
 }
 
+/// Take `v` from a line of time `now`, unless what is held is newer: a
+/// line that says it is older than one already taken changes nothing (seen
+/// on readsb: a line stated 5 s before the one it had, arriving after it,
+/// moved neither the position nor the altitude or speed).
+fn take<T: Copy>(f: &mut F<T>, v: Option<T>, src: Source, now: Ms) {
+    if let Some(v) = v {
+        if f.src == Source::Invalid || f.t <= now {
+            f.accept(v, src, now);
+        }
+    }
+}
+
 /// `now` is the time of the data, `wall` the time it arrived.
 pub fn apply_external(a: &mut Aircraft, e: &External, now: Ms, wall: Ms) -> Pos {
     a.seen = a.seen.max(if e.source == Source::Jaero { now } else { wall });
     a.checked = a.seen;
     a.messages = a.messages.wrapping_add(1);
     let src = e.source;
-    if let Some(v) = e.alt_baro {
-        a.alt_baro.accept(v, src, now);
-    }
-    if let Some(v) = e.alt_geom {
-        a.alt_geom.accept(v, src, now);
-    }
-    if let Some(v) = e.gs {
-        a.gs.accept(v, src, now);
-    }
-    if let Some(v) = e.track {
-        a.track.accept(v, src, now);
-    }
-    if let Some(v) = e.baro_rate {
-        a.baro_rate.accept(v, src, now);
-    }
-    if let Some(v) = e.squawk {
-        a.squawk.accept(v, src, now);
-    }
-    if let Some(v) = e.callsign {
-        a.callsign.accept(v, src, now);
-    }
-    if let Some(v) = e.ground {
-        a.ground.accept(v, src, now);
-    }
-    if let Some(v) = e.alert {
-        a.alert.accept(v, src, now);
-    }
-    if let Some(v) = e.spi {
-        a.spi.accept(v, src, now);
-    }
+    take(&mut a.alt_baro, e.alt_baro, src, now);
+    take(&mut a.alt_geom, e.alt_geom, src, now);
+    take(&mut a.gs, e.gs, src, now);
+    take(&mut a.track, e.track, src, now);
+    take(&mut a.baro_rate, e.baro_rate, src, now);
+    take(&mut a.squawk, e.squawk, src, now);
+    take(&mut a.callsign, e.callsign, src, now);
+    take(&mut a.ground, e.ground, src, now);
+    take(&mut a.alert, e.alert, src, now);
+    take(&mut a.spi, e.spi, src, now);
     let Some((lat, lon)) = e.pos else { return Pos::None };
+    if a.pos.src != Source::Invalid && a.pos.t > now {
+        return Pos::None;
+    }
     if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
         return Pos::None;
     }
@@ -2747,6 +2742,21 @@ mod tests {
         assert!(a.pos_valid(T0) && !a.pos_shown(T0));
         a.rel = 1;
         assert!(a.pos_shown(T0));
+    }
+
+    /// readsb dates a BaseStation line by the time it states (seen_pos
+    /// that old, tools/parity_probe.py), and a line stated before the one
+    /// it holds, arriving after it, changes nothing.
+    #[test]
+    fn a_line_stated_before_the_one_held_changes_nothing() {
+        let line = |lon: f64, alt: i32| External { source: Source::Sbs, pos: Some((45.5, lon)), alt_baro: Some(alt), gs: Some(450.0), addr_type: Some(AddrType::Other), ..Default::default() };
+        let mut a = Aircraft::new(11, T0);
+        assert_eq!(apply_external(&mut a, &line(9.25, 35000), T0 + 5_000, T0 + 8_000), Pos::New);
+        assert_eq!(a.pos.age_s(T0 + 8_000), 3.0, "dated as stated");
+        assert_eq!(apply_external(&mut a, &line(9.20, 34000), T0, T0 + 9_000), Pos::None);
+        assert_eq!((a.pos.v, a.alt_baro.get(T0 + 9_000)), ((45.5, 9.25), Some(35000)));
+        assert_eq!(apply_external(&mut a, &line(9.253, 35100), T0 + 6_000, T0 + 9_000), Pos::New);
+        assert_eq!(a.alt_baro.get(T0 + 9_000), Some(35100));
     }
 
     #[test]
