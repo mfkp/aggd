@@ -148,7 +148,7 @@ pub fn record(a: &mut Aircraft, now: Ms, out: &mut Vec<u8>) {
         a.rate_t = now;
     }
     r.u16(31, (a.rate * 10.0) as u32);
-    r.0[64] = a.category;
+    r.0[64] = a.category_shown(now).unwrap_or(0);
     f!(nav_modes, 77, 2, |v| r.0[66] = v);
     let mut emergency = 0;
     f!(emergency, 76, 3, |v| emergency = v & 15);
@@ -179,7 +179,7 @@ pub fn record(a: &mut Aircraft, now: Ms, out: &mut Vec<u8>) {
     f!(gva, 76, 0, |v| b72 |= (v & 3) << 2);
     f!(sda, 76, 1, |v| b72 |= (v & 3) << 4);
     if a.version >= 1 {
-        b72 |= (a.nic_a as u8) << 6 | (a.nic_c as u8) << 7;
+        b72 |= (a.nic_a_now(now) as u8) << 6 | (a.nic_c as u8) << 7;
         r.bit(75, 2, true);
         r.bit(75, 3, a.pos_surface);
     }

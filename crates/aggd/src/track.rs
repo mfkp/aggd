@@ -34,6 +34,15 @@ pub const JAERO_AFTER: Ms = 300_000;
 /// ADS-C report; one heard no other way keeps the kind).
 pub const MLAT_TYPE_TTL: Ms = 45_000;
 pub const JAERO_TYPE_TTL: Ms = 90_000;
+/// The emitter category is shown for 37 minutes after the identification
+/// message that stated it. Measured on readsb: it went exactly 2,220 s
+/// after the last identification in 4 of 4 histories, whatever else kept
+/// the aircraft listed (BaseStation lines every 2 or 5 s, Mode S replies
+/// every 20 s, a velocity or position squitter); an identification at
+/// 120 s moved that to 2,340 s. On live ghost-fed aircraft, 119 of 120
+/// that readsb showed with a category had had a message of their own in
+/// the last 45 minutes, and 119 of 120 shown without one had not in 15.
+pub const CATEGORY_TTL: Ms = 2_220_000;
 /// Even and odd position messages pair up within a window that depends
 /// on how far the aircraft can have gone. Measured on readsb with pairs
 /// a set time apart: half a minute for an aircraft whose ground speed
@@ -184,6 +193,8 @@ pub struct Aircraft {
     pub sbs_callsign: [u8; 8],
     pub emergency: F<u8>,
     pub category: u8,
+    /// when an identification message last stated the category
+    pub category_t: Ms,
     pub ground: F<bool>,
     pub nav_qnh: F<f32>,
     pub nav_alt_mcp: F<u32>,
@@ -197,6 +208,8 @@ pub struct Aircraft {
     pub adsr_version: i8,
     pub tisb_version: i8,
     pub nic_a: bool,
+    /// when a status message last stated NIC supplement-A
+    pub nic_a_t: Ms,
     pub nic_c: bool,
     pub hrd_magnetic: bool,
     pub track_not_heading: bool,
@@ -213,6 +226,8 @@ pub struct Aircraft {
     pub direct: Ms,
     /// when it was first heard
     pub created: Ms,
+    /// a BaseStation feed (sbs_in) has described it
+    pub sbs_fed: bool,
     /// its own squitters currently count it as an ADS-B aircraft: set by a
     /// decoded position, cleared by a squitter that finds none current
     pub adsb_pos: Ms,
@@ -364,6 +379,7 @@ impl Aircraft {
             sbs_callsign: [0; 8],
             emergency: F::default(),
             category: 0,
+            category_t: 0,
             ground: F::default(),
             nav_qnh: F::default(),
             nav_alt_mcp: F::default(),
@@ -376,6 +392,7 @@ impl Aircraft {
             adsr_version: -1,
             tisb_version: -1,
             nic_a: false,
+            nic_a_t: 0,
             nic_c: false,
             hrd_magnetic: false,
             track_not_heading: true,
@@ -387,6 +404,7 @@ impl Aircraft {
             es_seen: 0,
             direct: 0,
             created: now,
+            sbs_fed: false,
             adsb_pos: 0,
             ver_t: 0,
             gps_lost: 0,
@@ -718,6 +736,21 @@ impl Aircraft {
         Some(w)
     }
 
+    /// The emitter category to show, if any: until `CATEGORY_TTL` after
+    /// the identification message that stated it.
+    pub fn category_shown(&self, now: Ms) -> Option<u8> {
+        (self.category != 0 && now.saturating_sub(self.category_t) <= CATEGORY_TTL).then_some(self.category)
+    }
+
+    /// NIC supplement-A, while the status message that stated it is
+    /// current. Measured on readsb: position messages every second whose
+    /// integrity depends on it (type 11 with supplement-B, version 2)
+    /// read as nic 9 / rc 75 until 60 s after the last status message
+    /// and as 8 / 186 from 61 s, the version still shown (on two runs).
+    pub fn nic_a_now(&self, now: Ms) -> bool {
+        self.nic_a && now.saturating_sub(self.nic_a_t) <= FIELD_TTL
+    }
+
     /// The ADS-B version to show, if any.
     pub fn version_shown(&self, now: Ms) -> Option<i8> {
         if self.version < 0 {
@@ -793,6 +826,7 @@ pub fn bearing(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 /// Apply one decoded Mode S message. `rx_ref`: the receiver's rough
 /// location when it is known, the last resort for surface positions.
 pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Option<(f64, f64)>, key: u64) -> Applied {
+    silence_forgets_version(a, now);
     a.seen = now;
     a.direct = now;
     if matches!(m.df, 11 | 17 | 18) {
@@ -819,8 +853,24 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
         // its first message; a transponder's own squitters count once
         // they have given a position
         if let Some(t) = m.addr_type {
-            a.addr_type = t;
-            a.addr_type_t = now;
+            // But a rebroadcast (TIS-B, ADS-R) of an aircraft whose own
+            // position is current leaves it what it is: its own position
+            // decides, as below, or 90 s without one. Measured on readsb,
+            // its own squitters every second with rebroadcast positions or
+            // velocities every second beside them: adsb_icao and its
+            // version throughout; when its own stopped, tisb_icao or
+            // adsr_icao once a rebroadcast position was taken (15 s on),
+            // and with rebroadcast velocities alone tisb_icao 91 s on, the
+            // version gone, as any message finds it then.
+            let own = a.addr_type == AddrType::AdsbIcao && a.adsb_pos != 0;
+            let rebroadcast = matches!(m.source, Source::Tisb | Source::Adsr);
+            if !(rebroadcast && own && now.saturating_sub(a.adsb_pos) <= ES_TTL) {
+                if rebroadcast && own {
+                    a.version = -1;
+                }
+                a.addr_type = t;
+                a.addr_type_t = now;
+            }
         }
     }
     if matches!(m.df, 17 | 18) {
@@ -935,7 +985,14 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
             if a.track_not_heading {
                 a.track.accept(h, src, now);
             } else if a.hrd_magnetic {
-                a.mag_heading.accept(h, src, now);
+                // and the true heading follows from it as in the air
+                // (readsb: a surface heading of 90.0 magnetic at 45.63 N
+                // 8.72 E was 93.6 true; on live traffic 236.25 was 250.17
+                // on a2a219, 5 of 5 sampled on the ground)
+                if a.mag_heading.accept(h, src, now) && a.pos.valid(now) {
+                    let d = crate::geomag::lookup(a.pos.v.0, a.pos.v.1);
+                    a.true_heading.accept((h + d).rem_euclid(360.0), src, now);
+                }
             } else {
                 a.true_heading.accept(h, src, now);
             }
@@ -976,6 +1033,7 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
     }
     if let Some(c) = m.category {
         a.category = c;
+        a.category_t = now;
     }
     if let Some(v) = m.emergency {
         a.emergency.accept(v, src, now);
@@ -1020,6 +1078,7 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
     }
     if let Some(v) = op.nic_a {
         a.nic_a = v;
+        a.nic_a_t = now;
     }
     if let Some(v) = op.nic_c {
         a.nic_c = v;
@@ -1038,6 +1097,9 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
     }
     if let Some(v) = op.sil_per_sample {
         a.sil_type = if v { 2 } else { 1 };
+    } else if op.sil.is_some() {
+        // a target state message, a version 1 status message
+        sil_unqualified(a);
     }
     if let Some(v) = op.gva {
         a.gva.accept(v, src, now);
@@ -1058,9 +1120,7 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
         if let Some((nac_p, sil)) = modes::v0_accuracy(m.tc) {
             a.nac_p.accept(nac_p, src, now);
             a.sil.accept(sil, src, now);
-            if a.sil_type == 255 {
-                a.sil_type = 0;
-            }
+            sil_unqualified(a);
         }
     }
     let mut out = Applied { pos: Pos::None, lat: 0.0, lon: 0.0 };
@@ -1075,9 +1135,7 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
             if let Some((nac_p, sil)) = modes::v0_accuracy(c.tc) {
                 a.nac_p.accept(nac_p, src, now);
                 a.sil.accept(sil, src, now);
-                if a.sil_type == 255 {
-                    a.sil_type = 0;
-                }
+                sil_unqualified(a);
             }
         }
         out.pos = position(a, &c, src, now, rx, rx_ref, key);
@@ -1165,7 +1223,7 @@ fn adopt(a: &mut Aircraft, lat: f64, lon: f64, c: &Cpr, src: Source, now: Ms, rx
         a.calc_track.t = now;
         a.calc_track.src = src;
     }
-    let (nic, rc) = modes::nic_rc(c, a.version.max(0) as u8, a.nic_a, a.nic_c);
+    let (nic, rc) = modes::nic_rc(c, a.version.max(0) as u8, a.nic_a_now(now), a.nic_c);
     a.nic = nic;
     a.rc = rc;
     a.pos_rx = rx;
@@ -1365,6 +1423,8 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
 
     let mut fix: Option<(f64, f64)> = None;
     let mut global = false;
+    // read against where it was, from one message alone
+    let mut local = false;
     if let Some(o) = other.c {
         if o.surface == c.surface && now.saturating_sub(other.t) <= window {
             let (e, d) = if c.odd { (o, *c) } else { (*c, o) };
@@ -1398,6 +1458,7 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
         global = false;
         news = false;
         fix = cpr::local(c.lat, c.lon, c.odd, c.surface, a.pos.v.0, a.pos.v.1);
+        local = true;
     }
     let Some((mut lat, mut lon)) = fix else { return Pos::None };
 
@@ -1412,7 +1473,7 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
         let reach = reach_m(a, c.surface, now, dt);
         if dist_m(a.pos.v.0, a.pos.v.1, lat, lon) > reach {
             if let Some((l, o)) = cpr::local(c.lat, c.lon, c.odd, c.surface, a.pos.v.0, a.pos.v.1).filter(|&(l, o)| dist_m(a.pos.v.0, a.pos.v.1, l, o) <= reach) {
-                (lat, lon, global, news) = (l, o, false, false);
+                (lat, lon, global, news, local) = (l, o, false, false, true);
             }
         }
     }
@@ -1510,7 +1571,20 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
         return Pos::None;
     }
     let fresh = a.restarted || a.pos.src == Source::Invalid || a.pos.src < Source::Tisb;
+    let (ref_nic, ref_rc) = (a.nic, a.rc);
     adopt(a, lat, lon, c, src, now, rx, news);
+    if local {
+        // A position read against the one before is no better than it.
+        // Measured on readsb, single messages each read against the place
+        // before: after a pair at nic 8 / rc 186, type 9 messages (11 / 8
+        // by their type) read as 8 / 8; after a pair at 11 / 8, type 11
+        // (8 / 186) as 8 / 8 and type 12 (7 / 371) as 7 / 8; after a
+        // BaseStation position (0 / 0), type 11 as 0 / 0; every one of
+        // them, the place moving with each. A pair gives its own again.
+        // Each of the two is the lesser of the message's and the place's.
+        a.nic = a.nic.min(ref_nic);
+        a.rc = a.rc.min(ref_rc);
+    }
     if fresh {
         a.pos_globals = 0;
     }
@@ -1534,6 +1608,39 @@ const ANCHOR_HOLD: u32 = 30_000;
 
 /// How long a version stands on an aircraft that is not placed.
 const VERSION_HOLD: Ms = 45_000;
+
+/// An aircraft a BaseStation feed places keeps the version it stated for
+/// as long as messages keep coming, whatever they are, and loses it to
+/// the first message after a silence of more than VERSION_HOLD. Measured
+/// on readsb, its own squitters (version 2) until 30 s, then lines every
+/// 2 s until 100 s, then silence: lines back after 30, 36 and 40 s found
+/// the version, after 46, 50, 56, 58, 60, 62, 90 s and longer did not
+/// (it was shown through the silence, and the category stayed); an
+/// all-call reply after 240 s did not either. Lines 30 s apart kept it
+/// for the 23 minutes watched.
+fn silence_forgets_version(a: &mut Aircraft, now: Ms) {
+    if a.addr_type == AddrType::Other && a.version >= 0 && now.saturating_sub(a.seen) > VERSION_HOLD {
+        a.version = -1;
+    }
+}
+
+/// A SIL from a message that says nothing of what it is per (a target
+/// state message, a version 1 status message, a version 0 position): its
+/// kind is "unknown" where none is held, or where a BaseStation position
+/// has hidden the one stated. One stated per hour or per sample stands.
+/// Measured on readsb (sil_type after each, aggd showing none in the
+/// first four): target state messages alone, "unknown"; a BaseStation
+/// position, then target state messages, "unknown", and so with the
+/// status message's "perhour" stated before the BaseStation position; a
+/// BaseStation position, then version 0 position messages, "unknown";
+/// version 1 status messages alone, "unknown"; "perhour" or "persample"
+/// stated, then target state messages, as stated. (The supplement bit a
+/// target state message may carry changes none of that.)
+fn sil_unqualified(a: &mut Aircraft) {
+    if a.sil_type == 255 || a.sil_type == 3 {
+        a.sil_type = 0;
+    }
+}
 
 /// The version of an aircraft's own ADS-B, from one of its squitters
 /// (`stated` if it is a status message): what is stated, when that
@@ -1650,22 +1757,40 @@ pub struct External {
 /// Take `v` from a line of time `now`, unless what is held is newer: a
 /// line that says it is older than one already taken changes nothing (seen
 /// on readsb: a line stated 5 s before the one it had, arriving after it,
-/// moved neither the position nor the altitude or speed).
-fn take<T: Copy>(f: &mut F<T>, v: Option<T>, src: Source, now: Ms) {
-    if let Some(v) = v {
-        if f.src == Source::Invalid || f.t <= now {
-            f.accept(v, src, now);
-        }
+/// moved neither the position nor the altitude or speed). Whether it took.
+fn take<T: Copy>(f: &mut F<T>, v: Option<T>, src: Source, now: Ms) -> bool {
+    match v {
+        Some(v) if f.src == Source::Invalid || f.t <= now => f.accept(v, src, now),
+        _ => false,
+    }
+}
+
+/// A barometric altitude from elsewhere gives a geometric one by the
+/// difference the aircraft's last velocity message carried, while that
+/// difference is current. Measured on readsb with BaseStation lines every
+/// 2 s and velocity messages stating +225 ft: every line's altitude came
+/// back as alt_geom 225 ft higher until 60 s after the last velocity
+/// message (in three histories: lines that took over from the aircraft's
+/// own altitude, lines that were its only altitude, one velocity message
+/// among lines), and the last one made then stood its own 60 s and went,
+/// 120 s after the velocity message.
+fn geom_from_delta(a: &mut Aircraft, baro: i32, src: Source, now: Ms) {
+    if let Some(d) = a.geom_delta.get(now) {
+        a.alt_geom.accept(baro + d, src, now);
     }
 }
 
 /// `now` is the time of the data, `wall` the time it arrived.
 pub fn apply_external(a: &mut Aircraft, e: &External, now: Ms, wall: Ms) -> Pos {
+    silence_forgets_version(a, wall);
     a.seen = a.seen.max(if e.source == Source::Jaero { now } else { wall });
     a.checked = a.seen;
     a.messages = a.messages.wrapping_add(1);
     let src = e.source;
-    take(&mut a.alt_baro, e.alt_baro, src, now);
+    a.sbs_fed |= src == Source::Sbs;
+    if take(&mut a.alt_baro, e.alt_baro, src, now) && e.alt_geom.is_none() {
+        geom_from_delta(a, a.alt_baro.v, src, now);
+    }
     take(&mut a.alt_geom, e.alt_geom, src, now);
     take(&mut a.gs, e.gs, src, now);
     take(&mut a.track, e.track, src, now);
@@ -1759,7 +1884,9 @@ pub fn apply_uat(a: &mut Aircraft, u: &modes::uat::Uat, now: Ms) -> Pos {
             a.callsign.accept(c, src, now);
         }
         if let Some(c) = u.category {
+            // (the same lifetime as an extended squitter's; not probed)
             a.category = c;
+            a.category_t = now;
         }
     }
     a.ground.accept(u.ground, src, now);
@@ -2757,6 +2884,354 @@ mod tests {
         assert_eq!((a.pos.v, a.alt_baro.get(T0 + 9_000)), ((45.5, 9.25), Some(35000)));
         assert_eq!(apply_external(&mut a, &line(9.253, 35100), T0 + 6_000, T0 + 9_000), Pos::New);
         assert_eq!(a.alt_baro.get(T0 + 9_000), Some(35100));
+    }
+
+    #[test]
+    fn the_category_goes_37_minutes_after_the_identification() {
+        let json = |a: &Aircraft, t: Ms| {
+            let v = crate::json::View { now: t, reg: None, receiver_count: false, site: None, long_db: false };
+            let mut o = String::new();
+            crate::json::aircraft(&mut o, a, &v, None);
+            o
+        };
+        let mut a = Aircraft::new(1, T0);
+        feed(&mut a, &enc::ident(1, b"TEST123 ", 0xA3), T0);
+        // kept listed by a BaseStation feed, a reply and a squitter now
+        // and then: none of them renews it
+        let line = External { source: Source::Sbs, alt_baro: Some(36000), ..Default::default() };
+        let mut t = T0;
+        while t < T0 + 2_300_000 {
+            t += 5_000;
+            apply_external(&mut a, &line, t, t);
+            if t % 600_000 == 0 {
+                feed(&mut a, &enc::df11(1, false), t);
+                feed(&mut a, &enc::velocity(1, 450.0, 90.0, 0, None), t);
+            }
+        }
+        assert_eq!(a.category_shown(T0 + 2_220_000), Some(0xA3));
+        assert!(json(&a, T0 + 2_220_000).contains("\"category\":\"A3\""));
+        assert_eq!(a.category_shown(T0 + 2_221_000), None);
+        assert!(!json(&a, T0 + 2_221_000).contains("category"));
+        // an identification two minutes on moves the end two minutes on
+        let mut b = Aircraft::new(2, T0);
+        feed(&mut b, &enc::ident(2, b"TEST123 ", 0xA3), T0);
+        feed(&mut b, &enc::ident(2, b"TEST123 ", 0xA3), T0 + 120_000);
+        assert_eq!(b.category_shown(T0 + 2_339_000), Some(0xA3));
+        assert_eq!(b.category_shown(T0 + 2_341_000), None);
+    }
+
+    #[test]
+    fn a_basestation_altitude_gives_a_geometric_one_by_the_last_difference() {
+        // as probed on readsb: its own messages (velocity +225 ft) until
+        // 35 s, BaseStation lines every 2 s climbing 25 ft a second
+        let line = |sec: u64| External { source: Source::Sbs, pos: Some((45.503, 9.25)), alt_baro: Some(30_000 + 25 * sec as i32), ..Default::default() };
+        let mut a = Aircraft::new(1, T0);
+        for sec in 0..=200u64 {
+            let t = T0 + sec * 1000;
+            if sec <= 35 {
+                feed(&mut a, &enc::airborne_position(1, 45.5, 9.25, 36000, sec % 2 == 1, 11), t);
+                feed(&mut a, &enc::velocity(1, 440.0, 250.0, -640, Some(225)), t + 100);
+            }
+            if sec >= 4 && sec % 2 == 0 {
+                apply_external(&mut a, &line(sec), t + 200, t + 200);
+            }
+            let at = t + 300;
+            match sec {
+                30 => assert_eq!(a.alt_geom.get(at), Some(36225), "its own"),
+                // the lines have the altitude once its own is 15 s old
+                52 | 94 => {
+                    assert_eq!(a.alt_baro.get(at), Some(30_000 + 25 * sec as i32));
+                    assert_eq!(a.alt_geom.get(at), Some(30_225 + 25 * sec as i32), "{sec} s");
+                    assert_eq!(a.alt_geom.src, Source::Sbs);
+                }
+                // the difference is 60 s old: the last one made stands
+                96 | 153 => assert_eq!(a.alt_geom.get(at), Some(30_225 + 25 * 94), "{sec} s"),
+                156 => assert_eq!(a.alt_geom.get(at), None),
+                _ => {}
+            }
+        }
+        // lines that are the only altitude it has
+        let mut b = Aircraft::new(2, T0);
+        feed(&mut b, &enc::velocity(2, 440.0, 250.0, -640, Some(225)), T0);
+        apply_external(&mut b, &line(4), T0 + 4000, T0 + 4000);
+        assert_eq!(b.alt_geom.get(T0 + 4000), Some(30_325));
+        apply_external(&mut b, &line(60), T0 + 60_000, T0 + 60_000);
+        assert_eq!(b.alt_geom.get(T0 + 60_000), Some(31_725));
+        apply_external(&mut b, &line(62), T0 + 62_000, T0 + 62_000);
+        assert_eq!(b.alt_geom.get(T0 + 62_000), Some(31_725), "the difference has lapsed");
+    }
+
+    #[test]
+    fn nic_supplement_a_lasts_a_minute_after_the_status_message() {
+        // type 11 with supplement-B set, version 2: 9 / 75 with
+        // supplement-A, 8 / 186 without
+        let nic_b = |f: [u8; 14]| {
+            let mut me = [0u8; 8];
+            me[1..].copy_from_slice(&f[4..11]);
+            me[1] |= 1;
+            enc::raw_es(17, 5, 1, u64::from_be_bytes(me))
+        };
+        let mut a = Aircraft::new(1, T0);
+        for sec in 0..=100u64 {
+            let t = T0 + sec * 1000;
+            if sec % 5 == 0 && sec <= 30 {
+                feed(&mut a, &enc::op_status(1, 10, 3, 2, 2), t);
+            }
+            feed(&mut a, &nic_b(enc::airborne_position(1, 45.6 + sec as f64 * 3e-4, 9.25, 36000, sec % 2 == 1, 11)), t);
+            match sec {
+                30 | 90 => assert_eq!((a.nic, a.rc), (9, 75), "{sec} s"),
+                91 | 100 => assert_eq!((a.nic, a.rc), (8, 186), "{sec} s"),
+                _ => {}
+            }
+        }
+        assert_eq!(a.version_shown(T0 + 100_000), Some(2));
+    }
+
+    #[test]
+    fn a_single_message_is_no_better_than_the_place_it_is_read_against() {
+        // as probed on readsb: a pair of type 11 (8 / 186), then type 9
+        // messages alone (11 / 8 by their type), long after the pair
+        let mut a = Aircraft::new(1, T0);
+        for sec in 0..=80u64 {
+            let t = T0 + sec * 1000;
+            let lat = 45.5 + 5e-4 * sec as f64;
+            feed(&mut a, &enc::velocity(1, 440.0, 250.0, 0, None), t);
+            if sec == 3 || sec == 5 {
+                feed(&mut a, &enc::airborne_position(1, lat, 9.25, 36000, false, 11), t + 100);
+                feed(&mut a, &enc::airborne_position(1, lat, 9.25, 36000, true, 11), t + 200);
+                assert_eq!((a.nic, a.rc), (8, 186));
+            }
+            if (40..=64).contains(&sec) && sec % 2 == 0 {
+                let r = feed(&mut a, &enc::airborne_position(1, lat, 9.25, 36000, true, 9), t + 100);
+                assert_eq!(r.pos, Pos::New, "{sec} s");
+                assert!((a.pos.v.0 - lat).abs() < 1e-4);
+                assert_eq!((a.nic, a.rc), (8, 8), "{sec} s");
+            }
+            if sec == 70 {
+                feed(&mut a, &enc::airborne_position(1, lat, 9.25, 36000, false, 9), t + 100);
+                feed(&mut a, &enc::airborne_position(1, lat, 9.25, 36000, true, 9), t + 200);
+                assert_eq!((a.nic, a.rc), (11, 8), "a pair gives its own");
+            }
+        }
+        // after a pair at 11 / 8, worse messages alone: 8 / 8 and 7 / 8
+        for (tc, want) in [(11u8, (8, 8)), (12, (7, 8))] {
+            let mut c = Aircraft::new(3, T0);
+            for sec in 0..=50u64 {
+                let t = T0 + sec * 1000;
+                let lat = 45.9 + 5e-4 * sec as f64;
+                feed(&mut c, &enc::velocity(3, 440.0, 250.0, 0, None), t);
+                if sec == 3 || sec == 5 {
+                    feed(&mut c, &enc::airborne_position(3, lat, 9.25, 36000, false, 9), t + 100);
+                    feed(&mut c, &enc::airborne_position(3, lat, 9.25, 36000, true, 9), t + 200);
+                    assert_eq!((c.nic, c.rc), (11, 8));
+                }
+                if sec >= 40 && sec % 2 == 0 {
+                    assert_eq!(feed(&mut c, &enc::airborne_position(3, lat, 9.25, 36000, true, tc), t + 100).pos, Pos::New);
+                    assert_eq!((c.nic, c.rc), want, "type {tc}, {sec} s");
+                }
+            }
+        }
+        // read against a BaseStation position: 0 / 0, the place moving
+        let mut b = Aircraft::new(2, T0);
+        let sbs = External { source: Source::Sbs, pos: Some((45.7, 9.25)), ..Default::default() };
+        apply_external(&mut b, &sbs, T0, T0);
+        for i in 1..=5u64 {
+            let lat = 45.7 + 6e-4 * i as f64;
+            let r = feed(&mut b, &enc::airborne_position(2, lat, 9.25, 36000, true, 11), T0 + 2000 * i);
+            assert_eq!(r.pos, Pos::New);
+            assert!((b.pos.v.0 - lat).abs() < 1e-4);
+            assert_eq!((b.nic, b.rc), (0, 0), "message {i}");
+        }
+    }
+
+    #[test]
+    fn a_sil_that_says_nothing_of_its_kind_is_unknown() {
+        // each history as probed on readsb; 0 unknown, 1 per hour, 2 per
+        // sample, 3 hidden by a BaseStation position, 255 never stated
+        let ts = |addr: u32| enc::target_state(addr, 36000, 1013.6, 250.0, 0x13);
+        let sbs = External { source: Source::Sbs, pos: Some((45.7, 9.25)), alt_baro: Some(36000), ..Default::default() };
+        let me = |f: [u8; 14]| {
+            let mut b = [0u8; 8];
+            b[1..].copy_from_slice(&f[4..11]);
+            u64::from_be_bytes(b)
+        };
+        // target state messages alone
+        let mut a = Aircraft::new(1, T0);
+        feed(&mut a, &ts(1), T0);
+        assert_eq!(a.sil_type, 0);
+        let v = crate::json::View { now: T0, reg: None, receiver_count: false, site: None, long_db: false };
+        let mut o = String::new();
+        crate::json::aircraft(&mut o, &a, &v, None);
+        assert!(o.contains("\"sil_type\":\"unknown\""), "{o}");
+        // per hour stated, a BaseStation position, target state messages
+        let mut a = Aircraft::new(2, T0);
+        feed(&mut a, &enc::op_status(2, 10, 3, 2, 2), T0);
+        assert_eq!(a.sil_type, 1);
+        apply_external(&mut a, &sbs, T0 + 4000, T0 + 4000);
+        assert_eq!(a.sil_type, 3);
+        feed(&mut a, &ts(2), T0 + 8000);
+        assert_eq!(a.sil_type, 0);
+        // a BaseStation position, then version 0 position messages
+        let mut a = Aircraft::new(3, T0);
+        apply_external(&mut a, &sbs, T0, T0);
+        feed(&mut a, &enc::airborne_position(3, 45.7, 9.25, 36000, false, 11), T0 + 4000);
+        assert_eq!(a.sil_type, 0);
+        // version 1 status messages alone
+        let mut a = Aircraft::new(4, T0);
+        let v1 = (me(enc::op_status(4, 10, 3, 2, 2)) & !(7 << 13)) | 1 << 13;
+        feed(&mut a, &enc::raw_es(17, 5, 4, v1), T0);
+        assert_eq!((a.version, a.sil.get(T0), a.sil_type), (1, Some(3), 0));
+        // stated per hour or per sample: target state messages change nothing
+        let mut a = Aircraft::new(5, T0);
+        feed(&mut a, &enc::op_status(5, 10, 3, 2, 2), T0);
+        feed(&mut a, &ts(5), T0 + 6000);
+        assert_eq!(a.sil_type, 1);
+        let mut a = Aircraft::new(6, T0);
+        feed(&mut a, &enc::raw_es(17, 5, 6, me(enc::op_status(6, 10, 3, 2, 2)) | 1 << 1), T0);
+        assert_eq!(a.sil_type, 2);
+        feed(&mut a, &ts(6), T0 + 6000);
+        assert_eq!(a.sil_type, 2);
+    }
+
+    #[test]
+    fn a_magnetic_heading_on_the_ground_gives_the_true_one() {
+        // as probed on readsb: placed in the air, then on the ground at
+        // 45.63 N 8.72 E, its surface status saying the heading it sends
+        // is magnetic: 90.0 magnetic, 93.6 true, and no calc_track
+        let status = 31u64 << 51 | 1 << 48 | 2 << 13 | 1 << 3 | 1 << 2;
+        let mut a = Aircraft::new(1, T0);
+        feed(&mut a, &enc::airborne_position(1, 45.63, 8.72, 1000, false, 11), T0);
+        feed(&mut a, &enc::airborne_position(1, 45.63, 8.72, 1000, true, 11), T0 + 500);
+        feed(&mut a, &enc::raw_es(17, 4, 1, status), T0 + 1000);
+        assert!(a.hrd_magnetic && !a.track_not_heading);
+        let mut t = T0 + 2000;
+        for i in 0..6 {
+            feed(&mut a, &enc::surface_position(1, 45.63, 8.72, 12.0, 90.0, i % 2 == 1), t);
+            t += 1000;
+        }
+        assert!(a.on_ground(t) && a.pos_valid(t));
+        assert_eq!(a.mag_heading.get(t), Some(90.0));
+        let (th, _) = a.true_heading_at(t).expect("a true heading");
+        assert!((th - 93.6).abs() < 0.06, "{th}");
+        let v = crate::json::View { now: t, reg: None, receiver_count: false, site: None, long_db: false };
+        let mut o = String::new();
+        crate::json::aircraft(&mut o, &a, &v, None);
+        assert!(o.contains("\"true_heading\":93.6") && !o.contains("calc_track"), "{o}");
+    }
+
+    #[test]
+    fn a_rebroadcast_leaves_an_aircraft_its_kind_while_its_own_position_is_current() {
+        // as probed on readsb: its own squitters every second until 40 s,
+        // rebroadcasts of it every second from 10 s
+        let df18 = |f: [u8; 14], cf: u8| {
+            let mut b = [0u8; 8];
+            b[1..].copy_from_slice(&f[4..11]);
+            enc::raw_es(18, cf, 1, u64::from_be_bytes(b))
+        };
+        let shown = |a: &Aircraft, t: Ms| (crate::json::type_str(a, t), a.version_shown(t));
+        // rebroadcast positions (TIS-B, ADS-R), a little off its own
+        for (cf, kind) in [(2u8, "tisb_icao"), (6, "adsr_icao")] {
+            let mut a = Aircraft::new(1, T0);
+            for sec in 0..=70u64 {
+                let t = T0 + sec * 1000;
+                if sec <= 40 {
+                    feed(&mut a, &enc::airborne_position(1, 45.5, 9.25, 36000, sec % 2 == 1, 11), t);
+                    feed(&mut a, &enc::velocity(1, 440.0, 250.0, 0, None), t + 100);
+                    if sec % 5 == 0 {
+                        feed(&mut a, &enc::op_status(1, 10, 3, 2, 2), t + 200);
+                    }
+                }
+                if sec >= 10 {
+                    feed(&mut a, &df18(enc::airborne_position(1, 45.502, 9.25, 36000, sec % 2 == 1, 11), cf), t + 300);
+                }
+                let at = t + 400;
+                match sec {
+                    10 | 25 | 40 | 54 => assert_eq!(shown(&a, at), ("adsb_icao", Some(2)), "{kind} {sec} s"),
+                    56 | 70 => {
+                        assert_eq!(shown(&a, at), (kind, Some(2)), "{kind} {sec} s");
+                        assert!((a.pos.v.0 - 45.502).abs() < 1e-3);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // rebroadcast velocities alone: the kind lapses 90 s after its
+        // own last position, the version with it
+        let mut a = Aircraft::new(1, T0);
+        for sec in 0..=140u64 {
+            let t = T0 + sec * 1000;
+            if sec <= 40 {
+                feed(&mut a, &enc::airborne_position(1, 45.5, 9.25, 36000, sec % 2 == 1, 11), t);
+                if sec % 5 == 0 {
+                    feed(&mut a, &enc::op_status(1, 10, 3, 2, 2), t + 200);
+                }
+            }
+            if sec >= 10 {
+                feed(&mut a, &df18(enc::velocity(1, 440.0, 250.0, 0, None), 2), t + 300);
+            }
+            let at = t + 400;
+            match sec {
+                20 | 60 | 129 => assert_eq!(shown(&a, at), ("adsb_icao", Some(2)), "{sec} s"),
+                131 | 140 => assert_eq!(shown(&a, at), ("tisb_icao", None), "{sec} s"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_silence_takes_the_version_of_an_aircraft_a_basestation_feed_places() {
+        // as probed on readsb: its own squitters until 30 s, BaseStation
+        // lines every 2 s until 100 s, then silence
+        let fly = |gap: u64, back_by_reply: bool| {
+            let mut a = Aircraft::new(1, T0);
+            let line = External { source: Source::Sbs, pos: Some((45.503, 9.25)), alt_baro: Some(36000), addr_type: Some(AddrType::Other), ..Default::default() };
+            for sec in 0..=100u64 {
+                let t = T0 + sec * 1000;
+                if sec <= 30 {
+                    feed(&mut a, &enc::airborne_position(1, 45.5, 9.25, 36000, sec % 2 == 1, 11), t);
+                    if sec % 5 == 0 {
+                        feed(&mut a, &enc::ident(1, b"TEST123 ", 0xA3), t + 100);
+                        feed(&mut a, &enc::op_status(1, 10, 3, 2, 2), t + 200);
+                    }
+                }
+                if sec >= 10 && sec % 2 == 0 {
+                    apply_external(&mut a, &line, t + 300, t + 300);
+                }
+            }
+            assert_eq!(crate::json::type_str(&a, T0 + 100_300), "other");
+            // shown through the silence
+            assert_eq!(a.version_shown(T0 + 100_300 + gap * 1000 - 1000), Some(2));
+            let t = T0 + 100_300 + gap * 1000;
+            if back_by_reply {
+                feed(&mut a, &enc::df11(1, false), t);
+            } else {
+                apply_external(&mut a, &line, t, t);
+            }
+            (a.version_shown(t), a.category_shown(t))
+        };
+        for gap in [30, 36, 40] {
+            assert_eq!(fly(gap, false), (Some(2), Some(0xA3)), "back after {gap} s");
+        }
+        for gap in [46, 50, 58, 62, 90, 300] {
+            assert_eq!(fly(gap, false), (None, Some(0xA3)), "back after {gap} s");
+        }
+        assert_eq!(fly(240, true).0, None, "back with a reply");
+    }
+
+    #[test]
+    fn an_aircraft_a_feed_names_without_a_place_is_other() {
+        // as net.rs does with a BaseStation line for an unknown aircraft
+        let mut a = Aircraft::new(21, T0);
+        a.addr_type = AddrType::Other;
+        a.addr_type_t = T0;
+        let line = External { source: Source::Sbs, alt_baro: Some(30000), callsign: Some(*b"LONE1   "), ..Default::default() };
+        apply_external(&mut a, &line, T0, T0);
+        assert_eq!(crate::json::type_str(&a, T0 + 30_000), "other");
+        // heard directly too: "other" for a while, then the Mode S aircraft it is
+        feed(&mut a, &enc::df11(21, false), T0 + 10_000);
+        assert_eq!(crate::json::type_str(&a, T0 + 40_000), "other");
+        feed(&mut a, &enc::df11(21, false), T0 + 50_000);
+        assert_eq!(crate::json::type_str(&a, T0 + 50_000), "mode_s");
     }
 
     #[test]

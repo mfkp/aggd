@@ -85,14 +85,9 @@ impl Db {
         let line = String::from_utf8_lossy(&text[start..end]);
         let mut f = line.trim_end_matches('\r').split(';');
         let mut next = || f.next().unwrap_or("").trim().to_string();
-        let reg = next();
-        let typ = next();
-        // flags are binary digits: military, interesting, PIA, LADD
-        let flags = next().bytes().enumerate().fold(0u32, |a, (i, b)| if b == b'1' { a | 1 << i } else { a });
-        // long descriptions and owners are cut at 64 bytes, as readsb cuts them
-        let cut = |mut v: String| {
-            if v.len() > 64 {
-                let mut n = 64;
+        let cut = |mut v: String, max: usize| {
+            if v.len() > max {
+                let mut n = max;
                 while !v.is_char_boundary(n) {
                     n -= 1;
                 }
@@ -100,7 +95,16 @@ impl Db {
             }
             v
         };
-        let (desc, year, own_op) = (cut(next()), next(), cut(next()));
+        // A registration is cut at 12 bytes and a type at 4, as readsb
+        // cuts them (on live traffic MM-AV-SA-0015 was MM-AV-SA-001 there,
+        // 47 times a day; given the same database file, it showed
+        // ABCDEFGHIJKLMNOP / ABCDEFGHIJ as ABCDEFGHIJKL / ABCD).
+        let reg = cut(next(), 12);
+        let typ = cut(next(), 4);
+        // flags are binary digits: military, interesting, PIA, LADD
+        let flags = next().bytes().enumerate().fold(0u32, |a, (i, b)| if b == b'1' { a | 1 << i } else { a });
+        // long descriptions and owners are cut at 64 bytes, as readsb cuts them
+        let (desc, year, own_op) = (cut(next(), 64), next(), cut(next(), 64));
         Some(Arc::new(Entry { reg, typ, flags, desc, year, own_op }))
     }
 
@@ -151,6 +155,19 @@ mod tests {
         assert_eq!((e.reg.as_str(), e.typ.as_str(), e.flags, e.year.as_str(), e.own_op.as_str()), ("ZZ336", "A332", 1, "2011", "Royal Air Force"));
         assert_eq!(db.get(0x300068).unwrap().desc, "AIRBUS A-321");
         assert!(db.get(0x123456).is_none());
+    }
+
+    #[test]
+    fn a_registration_is_cut_at_12_and_a_type_at_4() {
+        // as readsb shows them, given the same file; the all-zero entry
+        // it shows as it is, at fffffe as anywhere else
+        let db = Db::parse(b"33FD6A;MM-AV-SA-0015;Q4;10;NORTHROP GRUMMAN RQ-4 Global Hawk;;;\nAB0003;ABCDEFGHIJKLMNOP;ABCDEFGHIJ;00;;;;\nFFFFFE;00000000;0000;00;;;;\n".to_vec());
+        let e = db.get(0x33FD6A).unwrap();
+        assert_eq!((e.reg.as_str(), e.typ.as_str()), ("MM-AV-SA-001", "Q4"));
+        let e = db.get(0xAB0003).unwrap();
+        assert_eq!((e.reg.as_str(), e.typ.as_str()), ("ABCDEFGHIJKL", "ABCD"));
+        let e = db.get(0xFFFFFE).unwrap();
+        assert_eq!((e.reg.as_str(), e.typ.as_str()), ("00000000", "0000"));
     }
 
     /// Many blocks: every record comes back as written, wherever its

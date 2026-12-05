@@ -917,7 +917,7 @@ pub fn add(a: &mut Aircraft, now: Ms, interval: Ms) {
             t: packed.t(),
             callsign: a.callsign.get(now).unwrap_or([0; 8]),
             squawk: a.squawk.get(now).unwrap_or(u16::MAX),
-            category: a.category,
+            category: a.category_shown(now).unwrap_or(0),
             emergency: a.emergency.get(now).unwrap_or(u8::MAX),
             nav_alt_mcp: a.nav_alt_mcp.get(now).unwrap_or(u32::MAX),
             nav_qnh: a.nav_qnh.get(now).unwrap_or(f32::NAN),
