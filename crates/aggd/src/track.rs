@@ -787,6 +787,7 @@ pub fn bearing(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 /// Apply one decoded Mode S message. `rx_ref`: the receiver's rough
 /// location when it is known, the last resort for surface positions.
 pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Option<(f64, f64)>, key: u64) -> Applied {
+    silence_forgets_version(a, now);
     a.seen = now;
     a.direct = now;
     if matches!(m.df, 11 | 17 | 18) {
@@ -1468,6 +1469,21 @@ const ANCHOR_HOLD: u32 = 30_000;
 /// How long a version stands on an aircraft that is not placed.
 const VERSION_HOLD: Ms = 45_000;
 
+/// An aircraft a BaseStation feed places keeps the version it stated for
+/// as long as messages keep coming, whatever they are, and loses it to
+/// the first message after a silence of more than VERSION_HOLD. Measured
+/// on readsb, its own squitters (version 2) until 30 s, then lines every
+/// 2 s until 100 s, then silence: lines back after 30, 36 and 40 s found
+/// the version, after 46, 50, 56, 58, 60, 62, 90 s and longer did not
+/// (it was shown through the silence, and the category stayed); an
+/// all-call reply after 240 s did not either. Lines 30 s apart kept it
+/// for the 23 minutes watched.
+fn silence_forgets_version(a: &mut Aircraft, now: Ms) {
+    if a.addr_type == AddrType::Other && a.version >= 0 && now.saturating_sub(a.seen) > VERSION_HOLD {
+        a.version = -1;
+    }
+}
+
 /// A SIL from a message that says nothing of what it is per (a target
 /// state message, a version 1 status message, a version 0 position): its
 /// kind is "unknown" where none is held, or where a BaseStation position
@@ -1615,6 +1631,7 @@ fn geom_from_delta(a: &mut Aircraft, baro: i32, src: Source, now: Ms) {
 
 /// `now` is the time of the data, `wall` the time it arrived.
 pub fn apply_external(a: &mut Aircraft, e: &External, now: Ms, wall: Ms) -> Pos {
+    silence_forgets_version(a, wall);
     a.seen = a.seen.max(if e.source == Source::Jaero { now } else { wall });
     a.checked = a.seen;
     a.messages = a.messages.wrapping_add(1);
@@ -2852,6 +2869,46 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn a_silence_takes_the_version_of_an_aircraft_a_basestation_feed_places() {
+        // as probed on readsb: its own squitters until 30 s, BaseStation
+        // lines every 2 s until 100 s, then silence
+        let fly = |gap: u64, back_by_reply: bool| {
+            let mut a = Aircraft::new(1, T0);
+            let line = External { source: Source::Sbs, pos: Some((45.503, 9.25)), alt_baro: Some(36000), addr_type: Some(AddrType::Other), ..Default::default() };
+            for sec in 0..=100u64 {
+                let t = T0 + sec * 1000;
+                if sec <= 30 {
+                    feed(&mut a, &enc::airborne_position(1, 45.5, 9.25, 36000, sec % 2 == 1, 11), t);
+                    if sec % 5 == 0 {
+                        feed(&mut a, &enc::ident(1, b"TEST123 ", 0xA3), t + 100);
+                        feed(&mut a, &enc::op_status(1, 10, 3, 2, 2), t + 200);
+                    }
+                }
+                if sec >= 10 && sec % 2 == 0 {
+                    apply_external(&mut a, &line, t + 300, t + 300);
+                }
+            }
+            assert_eq!(crate::json::type_str(&a, T0 + 100_300), "other");
+            // shown through the silence
+            assert_eq!(a.version_shown(T0 + 100_300 + gap * 1000 - 1000), Some(2));
+            let t = T0 + 100_300 + gap * 1000;
+            if back_by_reply {
+                feed(&mut a, &enc::df11(1, false), t);
+            } else {
+                apply_external(&mut a, &line, t, t);
+            }
+            (a.version_shown(t), a.category_shown(t))
+        };
+        for gap in [30, 36, 40] {
+            assert_eq!(fly(gap, false), (Some(2), Some(0xA3)), "back after {gap} s");
+        }
+        for gap in [46, 50, 58, 62, 90, 300] {
+            assert_eq!(fly(gap, false), (None, Some(0xA3)), "back after {gap} s");
+        }
+        assert_eq!(fly(240, true).0, None, "back with a reply");
     }
 
     #[test]
