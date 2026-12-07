@@ -274,6 +274,10 @@ pub struct Aircraft {
     /// led to, waiting for another of the aircraft's messages to agree:
     /// (lat, lon, time, frame key)
     far: Option<(f64, f64, Ms, u64)>,
+    /// the aircraft's own pairs that place it far from the track, agreeing
+    /// with each other, while no pair has fitted the track: (lat, lon,
+    /// first, last, frame key). See `CONTRA_HOLD`.
+    contra: Option<(f64, f64, Ms, Ms, u64)>,
     /// the message in hand came over a link the operator trusts
     /// (`--net-trusted`); set by the caller before each message
     pub by_trusted: bool,
@@ -426,6 +430,7 @@ impl Aircraft {
             suspect: None,
             blame_due: ([0; 4], 0),
             far: None,
+            contra: None,
             by_trusted: false,
             anchor: 0,
             pos_trusted: false,
@@ -575,6 +580,7 @@ impl Aircraft {
         self.pos_globals = 0;
         self.restarted = true;
         self.far = None;
+        self.contra = None;
         self.suspect = None;
         self.cpr = [RxCpr::default(); CPR_ROWS];
     }
@@ -1344,6 +1350,15 @@ fn out_of_reach(a: &Aircraft, lat: f64, lon: f64, src: Source, now: Ms) -> bool 
 const SOLVED_SLACK_M: f64 = 20_000.0;
 /// How long a far decode waits for another to agree with it.
 const FAR_HOLD: Ms = 10_000;
+/// How long the aircraft's own pairs may agree with each other on a place
+/// out of the track's reach, with none fitting the track, before the track
+/// is dropped for them. Measured on readsb (--json-reliable 2), a track
+/// near 0 N 0 E gone quiet for 150 or 400 s, then the aircraft's real
+/// place 24 degrees away: read one message at a time against the old
+/// track, four latitude zones off, as here; the real place shown 70 to 75 s
+/// after its pairs began, a pair a second, and 94 to 97 s after, a pair
+/// every 3 or 6 s.
+const CONTRA_HOLD: Ms = 70_000;
 /// How far from the aggregator's own location a surface position read
 /// against it is believed: what one receiver there could hear.
 const SITE_REACH_M: f64 = 500_000.0;
@@ -1472,6 +1487,31 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
     // at (seen on the probe: Rome and Texas gave the South Atlantic).
     // The message alone, read against an established track, says
     // whether it is the track's own.
+    // The aircraft's own pairs agreeing, for long enough, on a place the
+    // track cannot have led to, while none of them fits the track: the
+    // track is the one in error. Messages read one at a time against a
+    // wrong place stay as wrong as it, a whole number of zones off, and
+    // fit it (see `CONTRA_HOLD`). The track is dropped, and this pair
+    // agrees with the last.
+    if global && !a.restarted && a.pos.src >= Source::Tisb && a.pos.src != Source::Invalid && now.saturating_sub(a.pos.t) < 120_000 {
+        let dt = now.saturating_sub(a.pos.t) as f64 / 1000.0;
+        if dist_m(a.pos.v.0, a.pos.v.1, lat, lon) > reach_m(a, c.surface, now, dt) {
+            // (by place: an aircraft standing still says the very same
+            // thing again, and over the hold that is agreement enough)
+            let agrees = a.contra.filter(|&(clat, clon, _, last, _)| dist_m(clat, clon, lat, lon) <= reach_m(a, false, now, now.saturating_sub(last) as f64 / 1000.0));
+            let first = agrees.map_or(now, |c| c.2);
+            if let (Some((clat, clon, _, last, ckey)), true) = (agrees, now.saturating_sub(first) >= CONTRA_HOLD) {
+                a.start_over();
+                // the track's messages, said again, no longer renew it
+                a.recent_cpr = [u64::MAX; 6];
+                // and this pair agrees with the last (another message, or the
+                // same said again)
+                a.far = Some((clat, clon, last, if (ckey ^ key) & ((1 << 36) - 1) != 0 { ckey } else { !key }));
+            } else {
+                a.contra = Some((lat, lon, first, now, key));
+            }
+        }
+    }
     let own_adsb = !a.restarted && a.pos.src >= Source::Tisb && a.pos.src != Source::Invalid && now.saturating_sub(a.pos.t) < 120_000;
     if global && own_adsb && a.established() {
         let dt = now.saturating_sub(a.pos.t) as f64 / 1000.0;
@@ -1589,6 +1629,9 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
         // Each of the two is the lesser of the message's and the place's.
         a.nic = a.nic.min(ref_nic);
         a.rc = a.rc.min(ref_rc);
+    } else {
+        // a pair (or a surface pair) fits the track: nothing contradicts it
+        a.contra = None;
     }
     if fresh {
         a.pos_globals = 0;
@@ -2489,7 +2532,8 @@ mod tests {
             let mut a = Aircraft::new(1, T0);
             let mut key = 0;
             let mut n = 0.0;
-            let mut say = |a: &mut Aircraft, p: (f64, f64), odd: bool, t: Ms, first_rx: u64| {
+            // (each says where it is, the place it sends being returned)
+            let mut say = |a: &mut Aircraft, p: (f64, f64), odd: bool, t: Ms, first_rx: u64| -> (f64, f64) {
                 key += 1;
                 n += step;
                 let m = modes::decode(&enc::airborne_position(1, p.0 + n, p.1, 36000, odd, 11), |_| true).unwrap();
@@ -2507,34 +2551,81 @@ mod tests {
                         }
                     }
                 }
+                (p.0 + n, p.1)
             };
             let at = |a: &Aircraft, p: (f64, f64), t: Ms| a.pos_valid(t) && dist_m(a.pos.v.0, a.pos.v.1, p.0, p.1) < 60_000.0;
+            let mut rome_now = rome;
             let mut t = T0;
             for i in 0..40 {
-                say(&mut a, rome, i % 2 == 1, t, 1);
+                rome_now = say(&mut a, rome, i % 2 == 1, t, 1);
                 t += 500;
             }
-            assert!(at(&a, rome, t));
-            // both for forty seconds: the first is kept throughout
-            for i in 0..80 {
+            assert!(at(&a, rome_now, t));
+            // both for two minutes, longer than the second's pairs take to
+            // drop a track that none of its own fit (`CONTRA_HOLD`): the
+            // first is kept throughout
+            for i in 0..240 {
                 say(&mut a, texas, i % 2 == 1, t + 250, if nrx == 1 { 1 } else { 5 });
-                say(&mut a, rome, i % 2 == 0, t + 500, 1);
+                rome_now = say(&mut a, rome, i % 2 == 0, t + 500, 1);
                 t += 500;
-                assert!(at(&a, rome, t), "{nrx} receivers, step {step}, message {i}: at {:?}", a.pos.v);
+                assert!(at(&a, rome_now, t), "{nrx} receivers, step {step}, message {i}: at {:?}", a.pos.v);
             }
             // the first stops: the second takes over, not at once
             let stopped = t;
             let mut moved = None;
+            let mut texas_now;
             for i in 0..120 {
-                say(&mut a, texas, i % 2 == 1, t + 250, if nrx == 1 { 1 } else { 5 });
+                texas_now = say(&mut a, texas, i % 2 == 1, t + 250, if nrx == 1 { 1 } else { 5 });
                 t += 500;
-                assert!(at(&a, rome, t) || at(&a, texas, t) || !a.pos_valid(t), "{nrx} receivers, step {step}: at {:?}", a.pos.v);
-                if moved.is_none() && at(&a, texas, t) {
+                assert!(at(&a, rome_now, t) || at(&a, texas_now, t) || !a.pos_valid(t), "{nrx} receivers, step {step}: at {:?}", a.pos.v);
+                if moved.is_none() && at(&a, texas_now, t) {
                     moved = Some(t - stopped);
                 }
             }
             let moved = moved.expect("the second is believed in the end");
             assert!((8_000..=30_000).contains(&moved), "{nrx} receivers, step {step}: moved after {moved} ms");
+        }
+    }
+
+    #[test]
+    fn a_track_read_against_a_wrong_place_gives_way_to_its_own_pairs() {
+        // Seen on the shadow: a Gulf airliner's transponder said it was
+        // near 0 N 0 E for a while. When its real place came back, its
+        // messages read one at a time against that track fell four
+        // latitude zones south (24.4 degrees), and its pairs, decoded
+        // where it was, were refused as out of the track's reach: held
+        // there to its landing, 17 minutes; readsb had it right.
+        let (real, zero) = ((24.40, 55.08), (-0.0136, -0.0516));
+        // (under way, and standing still: the same words again and again)
+        for (quiet, odd_first, step) in [(150_000, true, 5e-4), (150_000, false, 5e-4), (400_000, true, 5e-4), (0, true, 5e-4), (150_000, true, 0.0), (150_000, false, 0.0)] {
+            let mut a = Aircraft::new(1, T0);
+            feed(&mut a, &enc::velocity(1, 450.0, 90.0, 0, None), T0);
+            let mut t = T0;
+            for i in 0..30 {
+                feed(&mut a, &enc::airborne_position(1, zero.0, zero.1 + i as f64 * 5e-4, 35000, i % 2 == 1, 11), t);
+                t += 500;
+            }
+            assert!(dist_m(a.pos.v.0, a.pos.v.1, zero.0, zero.1) < 10_000.0);
+            let back = t + quiet;
+            let mut released = None;
+            for i in 0..400u64 {
+                let now = back + i * 500;
+                if i % 20 == 0 {
+                    feed(&mut a, &enc::velocity(1, 450.0, 90.0, 0, None), now);
+                }
+                let r = feed(&mut a, &enc::airborne_position(1, real.0, real.1 + i as f64 * step, 35000, (i % 2 == 0) == odd_first, 11), now);
+                let there = a.pos_valid(now) && dist_m(a.pos.v.0, a.pos.v.1, real.0, real.1) < 50_000.0;
+                match released {
+                    None if there => released = Some(now - back),
+                    Some(_) => assert!(there, "quiet {quiet}, odd first {odd_first}, step {step}: back off at {:?} after {} ms ({:?})", a.pos.v, now - back, r.pos),
+                    None => {}
+                }
+            }
+            let released = released.unwrap_or_else(|| panic!("quiet {quiet}, odd first {odd_first}, step {step}: still at {:?}", a.pos.v));
+            assert!(released <= CONTRA_HOLD + 5_000, "quiet {quiet}, odd first {odd_first}, step {step}: released after {released} ms");
+            if quiet > 0 {
+                assert!(released >= CONTRA_HOLD, "quiet {quiet}, odd first {odd_first}, step {step}: released after {released} ms");
+            }
         }
     }
 
