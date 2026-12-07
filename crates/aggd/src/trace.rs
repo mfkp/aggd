@@ -1062,6 +1062,18 @@ fn detail_json(o: &mut String, d: &Detail, p: &Point) {
     o.push('}');
 }
 
+/// `v` scaled down by 10^`places`, with that many decimals: what
+/// `{:.places$}` gives for `v as f64 / 10^places`, without the float.
+fn decimal(out: &mut String, v: i64, places: u32) {
+    use std::fmt::Write;
+    let scale = 10u64.pow(places);
+    if v < 0 {
+        out.push('-');
+    }
+    let a = v.unsigned_abs();
+    let _ = write!(out, "{}.{:0w$}", a / scale, a % scale, w = places as usize);
+}
+
 /// tar1090's trace file for `points`, a slice of the aircraft's trace.
 pub fn render(addr: u32, db: Option<&crate::db::Entry>, points: &[Packed], details: &[Detail], out: &mut String) {
     use std::fmt::Write;
@@ -1091,13 +1103,17 @@ pub fn render(addr: u32, db: Option<&crate::db::Entry>, points: &[Packed], detai
     let _ = write!(out, "\"version\": \"aggd {}\",\n\"timestamp\": {:.3},\n\"trace\":[ \n", env!("CARGO_PKG_VERSION"), base as f64 / 1000.0);
     for (i, p) in points.iter().enumerate() {
         let p = &p.unpack();
-        let _ = write!(
-            out,
-            "[{:.2},{:.6},{:.6},",
-            (p.t - base) as f64 / 1000.0,
-            p.lat as f64 / 1e6,
-            p.lon as f64 / 1e6
-        );
+        // The numbers are whole ones scaled (millionths of a degree, tenths), and
+        // written as such: as floats, formatting them took a quarter of
+        // the process on a shadow of ~17,000 aircraft. A point's time is
+        // in tenths of a second, so to hundredths it ends in 0.
+        out.push('[');
+        decimal(out, (p.t - base) as i64 / 10, 2);
+        out.push(',');
+        decimal(out, p.lat as i64, 6);
+        out.push(',');
+        decimal(out, p.lon as i64, 6);
+        out.push(',');
         match p.alt {
             NONE => out.push_str("null"),
             GROUND => out.push_str("\"ground\""),
@@ -1108,12 +1124,14 @@ pub fn render(addr: u32, db: Option<&crate::db::Entry>, points: &[Packed], detai
         if p.gs == u16::MAX {
             out.push_str(",null");
         } else {
-            let _ = write!(out, ",{:.1}", p.gs as f64 / 10.0);
+            out.push(',');
+            decimal(out, p.gs as i64, 1);
         }
         if p.track == u16::MAX {
             out.push_str(",null");
         } else {
-            let _ = write!(out, ",{:.1}", p.track as f64 / 10.0);
+            out.push(',');
+            decimal(out, p.track as i64, 1);
         }
         let _ = write!(out, ",{}", p.flags);
         if p.rate == i16::MIN {
@@ -1175,6 +1193,41 @@ mod tests {
         assert_eq!(Packed::pack(&Point { alt: GROUND, ..p }).unpack().alt, GROUND);
         let q = Packed::pack(&Point { alt: NONE, alt_geom: 12_000, ..p }).unpack();
         assert_eq!((q.alt, q.alt_geom), (NONE, 12_000));
+    }
+
+    /// A trace file's numbers are written as the floats they were written
+    /// as before, character for character.
+    #[test]
+    fn whole_numbers_are_written_as_their_floats_were() {
+        let float = |v: i64, places: u32| format!("{:.*}", places as usize, v as f64 / 10f64.powi(places as i32));
+        let whole = |v: i64, places: u32| {
+            let mut s = String::new();
+            decimal(&mut s, v, places);
+            s
+        };
+        // places, latitude and longitude in millionths of a degree
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let edges = [0, 1, -1, 5, -5, 9, -9, 10, -10, 999_999, -999_999, 1_000_000, -1_000_000, 90_000_000, -90_000_000, 180_000_000, -180_000_000, i32::MAX as i64, i32::MIN as i64];
+        for v in edges.into_iter().chain((0..300_000).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % 360_000_001) as i64 - 180_000_000
+        })) {
+            assert_eq!(whole(v, 6), float(v, 6), "{v}");
+        }
+        // speeds and directions in tenths
+        for v in 0..=u16::MAX as i64 {
+            assert_eq!(whole(v, 1), float(v, 1));
+        }
+        // times: tenths of a second from the trace's first point, two days on
+        for tenths in 0..=2 * 86_400 * 10i64 {
+            let ms = tenths * 100;
+            assert_eq!(whole(ms / 10, 2), format!("{:.2}", ms as f64 / 1000.0));
+        }
+        // and a point's time is in tenths
+        let p = Packed::pack(&Point { t: 1_794_831_525_177, lat: 0, lon: 0, alt: NONE, alt_geom: NONE, gs: 0, track: 0, rate: 0, geom_rate: 0, ias: 0, flags: 0, addr_type: 0 });
+        assert_eq!(p.t() % 100, 0);
     }
 }
 

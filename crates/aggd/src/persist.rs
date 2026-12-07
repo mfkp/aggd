@@ -96,6 +96,54 @@ fn with_rows_of(old: &str, fresh: &str) -> Option<String> {
     Some(out)
 }
 
+/// gzip as `flate2::write::GzEncoder` writes it, from one compressor kept
+/// for many files. A new encoder per file allocates and clears its tables
+/// each time, and over thousands of small trace files a second that was a
+/// large share of the process (memory allocation and page faults beside
+/// the compression itself, on the shadow's profile).
+pub struct Gz {
+    c: flate2::Compress,
+    xfl: u8,
+}
+
+impl Gz {
+    pub fn new(level: flate2::Compression) -> Self {
+        // (GzEncoder's header: no name or time, the extra flags by level,
+        // and an unknown OS)
+        let xfl = if level.level() >= flate2::Compression::best().level() {
+            2
+        } else if level.level() <= flate2::Compression::fast().level() {
+            4
+        } else {
+            0
+        };
+        Gz { c: flate2::Compress::new(level, false), xfl }
+    }
+
+    pub fn compress(&mut self, data: &[u8]) -> Vec<u8> {
+        self.c.reset();
+        let mut out = Vec::with_capacity(data.len() / 4 + 64);
+        out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, self.xfl, 0xff]);
+        let mut used = 0;
+        loop {
+            if out.capacity() - out.len() < 1024 {
+                out.reserve(out.capacity().max(4096));
+            }
+            let before = self.c.total_in();
+            let status = self.c.compress_vec(&data[used..], &mut out, flate2::FlushCompress::Finish).expect("deflate into memory");
+            used += (self.c.total_in() - before) as usize;
+            if status == flate2::Status::StreamEnd {
+                break;
+            }
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(data);
+        out.extend_from_slice(&crc.sum().to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out
+    }
+}
+
 fn gunzip(path: &str) -> Option<String> {
     let mut text = String::new();
     flate2::read::GzDecoder::new(std::fs::File::open(path).ok()?).read_to_string(&mut text).ok()?;
@@ -132,6 +180,7 @@ struct DayFile {
 /// day in the table since this process first wrote it, nothing is read.
 pub fn write_history(ctx: &Ctx, dir: &str, from: usize, to: usize) -> usize {
     let mut files = 0;
+    let mut day_gz = Gz::new(flate2::Compression::new(4));
     for s in &ctx.store.shards()[from..to] {
         let mut jobs: Vec<DayFile> = Vec::new();
         {
@@ -189,9 +238,7 @@ pub fn write_history(ctx: &Ctx, dir: &str, from: usize, to: usize) -> usize {
                     more.push((addr, day));
                 }
             }
-            let mut e = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 5), flate2::Compression::new(4));
-            let _ = e.write_all(body.as_bytes());
-            let Ok(gz) = e.finish() else { continue };
+            let gz = day_gz.compress(body.as_bytes());
             let tmp = format!("{path}/.{name}.tmp");
             if std::fs::write(&tmp, gz).is_ok() && std::fs::rename(&tmp, format!("{path}/{name}")).is_ok() {
                 files += 1;
@@ -235,6 +282,8 @@ const TRACE_BATCH_BYTES: usize = 4 << 20;
 pub fn write_traces(ctx: &Ctx, dir: &str, from: usize, to: usize) -> (usize, usize) {
     let n_recent = ctx.cfg.trace_recent_points;
     let (mut files, mut failed) = (0, 0);
+    // readsb's are gzipped at its fastest setting
+    let mut gz = Gz::new(flate2::Compression::fast());
     for s in &ctx.store.shards()[from..to] {
         // what needs writing, then a batch at a time: rendered whole, a
         // day of traces (a restart, all of them at once) would be held
@@ -300,10 +349,7 @@ pub fn write_traces(ctx: &Ctx, dir: &str, from: usize, to: usize) -> (usize, usi
                 }
             }
             for (path, body) in jobs {
-                // readsb's are gzipped at its fastest setting
-                let mut e = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 5), flate2::Compression::fast());
-                let _ = e.write_all(body.as_bytes());
-                let Ok(gz) = e.finish() else { continue };
+                let gz = gz.compress(body.as_bytes());
                 let (parent, name) = path.rsplit_once('/').unwrap_or((".", &path));
                 let tmp = format!("{parent}/.{name}.tmp");
                 if std::fs::write(&tmp, gz).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
@@ -1726,6 +1772,83 @@ mod day_tests {
         assert!(with_rows_of(&before, &doc(&[p(0), p(30), p(60), p(90), p(120)])).is_none());
         // a file that cannot be read is replaced
         assert!(with_rows_of("{\"icao\":", &after).is_none());
+    }
+
+    /// The compressor kept between files writes what a new encoder per
+    /// file wrote, byte for byte, file after file.
+    #[test]
+    fn a_kept_compressor_writes_what_a_new_encoder_did() {
+        let t0 = 1_795_680_000_000;
+        for level in [flate2::Compression::fast(), flate2::Compression::new(4), flate2::Compression::best()] {
+            let mut gz = Gz::new(level);
+            for n in [0usize, 1, 142, 3000] {
+                let body = doc(&(0..n as u64).map(|s| Point { alt: 35_000 + (s % 7) as i32 * 25, gs: 4500, track: 900, ..point(t0 + s * 4000, 45_000_000 + s as i32 * 37, 9_000_000 - s as i32 * 11) }).collect::<Vec<_>>());
+                let mut e = flate2::write::GzEncoder::new(Vec::new(), level);
+                e.write_all(body.as_bytes()).unwrap();
+                assert_eq!(gz.compress(body.as_bytes()), e.finish().unwrap(), "{n} points at {level:?}");
+            }
+        }
+    }
+
+    /// How long rendering and gzipping a trace_recent and a trace_full
+    /// take, the old way and this one: cargo test --release -- --ignored --nocapture trace_file_cost
+    #[test]
+    #[ignore]
+    fn trace_file_cost() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+        let t0 = 1_795_680_000_000;
+        for n in [142usize, 2_000] {
+            let pts: Vec<Point> = (0..n as u64).map(|s| Point { alt: 35_000 + (s % 7) as i32 * 25, gs: 4500 + (s % 13) as u16, track: 900 + (s % 5) as u16, rate: -64, ..point(t0 + s * 4000, 45_000_000 + s as i32 * 1237, 9_000_000 - s as i32 * 911) }).collect();
+            let packed: Vec<Packed> = pts.iter().map(Packed::pack).collect();
+            let reps = 200_000 / n;
+            let t = Instant::now();
+            let mut body = String::new();
+            for _ in 0..reps {
+                body.clear();
+                trace::render(0x4ca123, None, &packed, &[], &mut body);
+            }
+            let render = t.elapsed().as_secs_f64() / reps as f64;
+            // the five numbers per point as floats, as render wrote them before
+            let t = Instant::now();
+            let mut s = String::new();
+            for _ in 0..reps {
+                s.clear();
+                for p in &pts {
+                    let _ = write!(s, "[{:.2},{:.6},{:.6},{:.1},{:.1}", (p.t - t0) as f64 / 1000.0, p.lat as f64 / 1e6, p.lon as f64 / 1e6, p.gs as f64 / 10.0, p.track as f64 / 10.0);
+                }
+            }
+            let floats = t.elapsed().as_secs_f64() / reps as f64;
+            let t = Instant::now();
+            let mut s = String::new();
+            for _ in 0..reps {
+                s.clear();
+                for p in &pts {
+                    s.push('[');
+                    for (v, k) in [((p.t - t0) as i64 / 10, 2), (p.lat as i64, 6), (p.lon as i64, 6), (p.gs as i64, 1), (p.track as i64, 1)] {
+                        let scale = 10u64.pow(k);
+                        let a = v.unsigned_abs();
+                        let _ = write!(s, "{}{}.{:0w$},", if v < 0 { "-" } else { "" }, a / scale, a % scale, w = k as usize);
+                    }
+                }
+            }
+            let whole = t.elapsed().as_secs_f64() / reps as f64;
+            let t = Instant::now();
+            for _ in 0..reps {
+                let mut e = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 5), flate2::Compression::fast());
+                e.write_all(body.as_bytes()).unwrap();
+                std::hint::black_box(e.finish().unwrap());
+            }
+            let new_enc = t.elapsed().as_secs_f64() / reps as f64;
+            let mut gz = Gz::new(flate2::Compression::fast());
+            let t = Instant::now();
+            for _ in 0..reps {
+                std::hint::black_box(gz.compress(body.as_bytes()));
+            }
+            let kept = t.elapsed().as_secs_f64() / reps as f64;
+            println!("{n:5} points, {:6} bytes: render now {:7.1} us | numbers as floats {:7.1} us, as whole numbers {:7.1} us | gzip, new encoder {:7.1} us, kept {:7.1} us",
+                body.len(), render * 1e6, floats * 1e6, whole * 1e6, new_enc * 1e6, kept * 1e6);
+        }
     }
 
     /// A day begun by readsb and carried on by aggd, in the directory
