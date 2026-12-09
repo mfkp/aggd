@@ -1186,6 +1186,23 @@ const ESTABLISHED: u8 = 3;
 const QUIET: Ms = 7_000;
 const START_OVER: u8 = 17;
 
+/// A pair at `lat`/`lon` that the track cannot have led to: noted, and
+/// once pairs agreeing on their place (by place: an aircraft standing
+/// still says the very same thing again, and over the hold that is
+/// agreement enough) have done so for `CONTRA_HOLD`, the first of them,
+/// the last's time and its key, for the track to give way.
+fn held_against(a: &mut Aircraft, lat: f64, lon: f64, surface: bool, now: Ms, key: u64) -> Option<(f64, f64, Ms, u64)> {
+    let agrees = a.contra.filter(|&(clat, clon, _, last, _)| dist_m(clat, clon, lat, lon) <= reach_m(a, surface, now, now.saturating_sub(last) as f64 / 1000.0));
+    let first = agrees.map_or(now, |c| c.2);
+    match agrees {
+        Some((clat, clon, _, last, ckey)) if now.saturating_sub(first) >= CONTRA_HOLD => Some((clat, clon, last, ckey)),
+        _ => {
+            a.contra = Some((lat, lon, first, now, key));
+            None
+        }
+    }
+}
+
 fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Option<(f64, f64)>, frame_key: u64) -> Pos {
     // Both fields zero is a transponder with no fix saying so in a
     // position message. Decoded, a surface pair of them lands on the
@@ -1268,7 +1285,34 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
                 // and the next is tried: the receiver's, then where the
                 // aircraft last stood.
                 let near = |(rl, ro): (f64, f64)| cpr::global_surface(e.lat, e.lon, d.lat, d.lon, c.odd, rl, ro).filter(|&(l, o)| dist_m(rl, ro, l, o) <= SITE_REACH_M);
-                r.into_iter().chain(rx_ref).chain(known).chain(a.last_place).find_map(near)
+                let placed = r.into_iter().chain(rx_ref).chain(known).chain(a.last_place).find_map(near);
+                // A pair that fits no place the track could be at says the
+                // track is wrong, as an airborne one does (`CONTRA_HOLD`):
+                // its messages one at a time, read against the track, only
+                // repeat it. Seen on the shadow: an aircraft standing at a
+                // Nevada airport, its address also on another over Rio,
+                // read against Rio for 86 minutes. readsb showed the same
+                // place and dropped it 95 s after the pairs began (a pair
+                // every 5 s); this aircraft is then nowhere until a place
+                // it can be read against turns up (its receiver's).
+                if placed.is_none() && have_pos && a.pos.src >= Source::Tisb && now.saturating_sub(a.pos.t) < 120_000 {
+                    // (read as of its even half: read as of the newer, a pair
+                    // and the next, the same words, land kilometres apart when
+                    // the place they are read against is a quadrant off)
+                    if let Some((l, o)) = r.and_then(|(rl, ro)| cpr::global_surface(e.lat, e.lon, d.lat, d.lon, false, rl, ro)) {
+                        if held_against(a, l, o, true, now, key).is_some() {
+                            // and nothing of it is kept: not shown (as readsb
+                            // then shows nothing), nor a rough place to read by
+                            let last = a.last_place;
+                            a.start_over();
+                            a.last_place = last;
+                            a.pos.src = Source::Invalid;
+                            a.recent_cpr = [u64::MAX; 6];
+                            return Pos::None;
+                        }
+                    }
+                }
+                placed
             } else {
                 global = true;
                 cpr::global_airborne(e.lat, e.lon, d.lat, d.lon, c.odd)
@@ -1299,19 +1343,13 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
     if global && !a.restarted && a.pos.src >= Source::Tisb && a.pos.src != Source::Invalid && now.saturating_sub(a.pos.t) < 120_000 {
         let dt = now.saturating_sub(a.pos.t) as f64 / 1000.0;
         if dist_m(a.pos.v.0, a.pos.v.1, lat, lon) > reach_m(a, c.surface, now, dt) {
-            // (by place: an aircraft standing still says the very same
-            // thing again, and over the hold that is agreement enough)
-            let agrees = a.contra.filter(|&(clat, clon, _, last, _)| dist_m(clat, clon, lat, lon) <= reach_m(a, false, now, now.saturating_sub(last) as f64 / 1000.0));
-            let first = agrees.map_or(now, |c| c.2);
-            if let (Some((clat, clon, _, last, ckey)), true) = (agrees, now.saturating_sub(first) >= CONTRA_HOLD) {
+            if let Some((clat, clon, last, ckey)) = held_against(a, lat, lon, false, now, key) {
                 a.start_over();
                 // the track's messages, said again, no longer renew it
                 a.recent_cpr = [u64::MAX; 6];
                 // and this pair agrees with the last (another message, or the
                 // same said again)
                 a.far = Some((clat, clon, last, if (ckey ^ key) & ((1 << 36) - 1) != 0 { ckey } else { !key }));
-            } else {
-                a.contra = Some((lat, lon, first, now, key));
             }
         }
     }
@@ -2358,6 +2396,54 @@ mod tests {
             assert!(released <= CONTRA_HOLD + 5_000, "quiet {quiet}, odd first {odd_first}, step {step}: released after {released} ms");
             if quiet > 0 {
                 assert!(released >= CONTRA_HOLD, "quiet {quiet}, odd first {odd_first}, step {step}: released after {released} ms");
+            }
+        }
+    }
+
+    #[test]
+    fn a_track_on_the_ground_read_against_another_aircraft_gives_way() {
+        // Seen on the shadow: an address carried by an aircraft over Rio
+        // (a BaseStation feed) and one standing at Henderson, Nevada. The
+        // second's surface messages, read against Rio, put it in the zone
+        // beside Rio, and each renewed it there: 86 minutes, until the
+        // feed placed it in Nevada. readsb showed the same place and
+        // dropped it 95 s after its pairs began, a pair every 5 s.
+        let (rio, hen, rx_place) = ((-22.997, -43.236), (35.978, -115.139), (36.1, -115.2));
+        // (standing, and taxiing; with the receiver's place, and without)
+        for (step, receiver) in [(0.0, true), (0.0, false), (2e-5, true)] {
+            let mut a = Aircraft::new(1, T0);
+            let sbs = External { source: Source::Sbs, pos: Some(rio), gs: Some(90.0), ..Default::default() };
+            for i in 0..10u64 {
+                apply_external(&mut a, &sbs, T0 + i * 6000, T0 + i * 6000);
+            }
+            let start = T0 + 54_000 + 270_000;
+            let (mut beside_rio, mut released, mut placed) = (false, None, None);
+            for i in 0..80u64 {
+                let now = start + i * 2500;
+                let m = modes::decode(&enc::surface_position(1, hen.0 + i as f64 * step, hen.1, 0.0, 0.0, i % 2 == 1), |_| true).unwrap();
+                // (as net.rs: the receiver's place only for an aircraft with none)
+                let rx_ref = if receiver && !a.pos_valid(now) { Some(rx_place) } else { None };
+                apply(&mut a, &m, 100, now, 1, rx_ref, 0);
+                let valid = a.pos_valid(now);
+                if valid && dist_m(a.pos.v.0, a.pos.v.1, rio.0, rio.1) < 200_000.0 {
+                    beside_rio = true;
+                    assert!(released.is_none(), "step {step}, receiver {receiver}: back beside Rio at {} ms", now - start);
+                } else if beside_rio && released.is_none() {
+                    released = Some(now - start);
+                }
+                if valid && dist_m(a.pos.v.0, a.pos.v.1, hen.0, hen.1) < 2_000.0 && placed.is_none() {
+                    placed = Some(now - start);
+                }
+            }
+            // read against Rio first, as readsb was
+            assert!(beside_rio, "step {step}, receiver {receiver}");
+            let released = released.unwrap_or_else(|| panic!("step {step}, receiver {receiver}: still at {:?}", a.pos.v));
+            assert!((CONTRA_HOLD..=CONTRA_HOLD + 20_000).contains(&released), "step {step}, receiver {receiver}: released after {released} ms");
+            if receiver {
+                let placed = placed.unwrap_or_else(|| panic!("step {step}: never placed at Henderson, at {:?}", a.pos.v));
+                assert!(placed <= released + 10_000, "step {step}: placed after {placed} ms, released after {released} ms");
+            } else {
+                assert!(!a.pos_valid(start + 79 * 2500), "nowhere to read it against, yet at {:?}", a.pos.v);
             }
         }
     }
