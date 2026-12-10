@@ -11,7 +11,7 @@ REF_MLAT leads to the reference's sbs_in_mlat connector; for the candidate
 the script listens on CAND_MLAT_LISTEN and waits for its connector. RUN
 (0-9) keeps addresses apart between runs. tools/parity_probe.sh runs both.
 """
-import datetime, json, socket, subprocess, sys, time
+import datetime, json, os, socket, subprocess, sys, time
 
 P = (41.90, 12.50)
 FAR = (35.0, -100.0)
@@ -235,11 +235,32 @@ case("T", "pairs 1-20, SBS every 5 s 20-60, even FAR at 30, odds 30.5-37.5", mpa
 case("T", "SBS 1/s 1-60, odd FAR at 30, evens 30.5-37.5", msbs(1, 60) + [(30.0, "odd", FAR, 0)] + [(float(t) + 0.5, "even", mv(t + 0.5), 0) for t in range(30, 38)], 70)
 case("T", "SBS 1/s 1-60, one far pair at 30 (control)", msbs(1, 60) + pair(30.0, FAR, 0.5), 70)
 
+# A transponder whose even and odd messages say places ~8 km apart (seen on
+# the shadow, likely GNSS trouble): each pair decodes a whole zone off,
+# south or north as the odd falls north or south of the even, while each
+# message alone, read against the track, is about where the aircraft is.
+D_HALF = 0.07
+def npairs(a, b, sign, lon=0.0):
+    return sum(([(float(t), "even", mv(t), 0), (float(t) + 0.5, "odd", (mv(t + 0.5)[0] + sign(t) * D_HALF, mv(t + 0.5)[1] + lon), 0)] for t in range(a, b)), [])
+def alt(t): return 1 if t % 2 else -1
+def same(t): return 1
+def never(t): return 0
+case("N", "pairs 1-30, odd 8 km north 30-150, pairs from 150", mpairs(1, 30) + npairs(30, 150, same) + mpairs(150, 200), 200)
+case("N", "pairs 1-30, odd 8 km either side 30-150, pairs from 150", mpairs(1, 30) + npairs(30, 150, alt) + mpairs(150, 200), 200)
+case("N", "pairs 1-30, odd 8 km either side 30-200", mpairs(1, 30) + npairs(30, 200, alt), 200)
+case("N", "new: odd 8 km either side 1-120, pairs from 120", npairs(1, 120, alt) + mpairs(120, 170), 170)
+case("N", "new: odd 8 km north 1-120, pairs from 120", npairs(1, 120, same) + mpairs(120, 170), 170)
+case("N", "new: odd 0.13 deg east 1-120, pairs from 120", npairs(1, 120, never, 0.13) + mpairs(120, 170), 170)
+case("N", "SBS 1/s 1-200, pairs 1-30, odd 8 km either side 30-150", msbs(1, 200) + mpairs(1, 30) + npairs(30, 150, alt), 200)
+case("N", "SBS every 2 s 1-200, odd 8 km north from 20", [(float(t) + 0.3, "sbs", mv(t + 0.3), 0) for t in range(1, 200, 2)] + npairs(20, 200, same), 200)
+case("N", "SBS every 2 s 1-200, odd 0.13 deg east from 20", [(float(t) + 0.3, "sbs", mv(t + 0.3), 0) for t in range(1, 200, 2)] + npairs(20, 200, never, 0.13), 200)
+case("N", "pairs 1-30, odd 0.13 deg east 30-200", mpairs(1, 30) + npairs(30, 200, never, 0.13), 200)
+
 def main():
     rb, rs, rm, rj, cb, cs, cm, cj, bench, run = sys.argv[1:11]
     groups = sys.argv[11] if len(sys.argv) > 11 else "ABCDEFGHIJ"
     global COARSE
-    COARSE = groups in ("W", "L", "T")
+    COARSE = groups in ("W", "L", "T", "N") and not os.environ.get("PROBE_FINE")
     run = int(run)
     cases = {n: c for n, c in CASES.items() if c[0] in groups}
     lst = socket.socket()

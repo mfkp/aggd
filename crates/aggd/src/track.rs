@@ -1392,6 +1392,30 @@ fn words(c: &Cpr) -> u64 {
 fn shares(f: (f64, f64, Ms, u64, u64), key: u64, half: u64) -> bool {
     (key ^ f.3) & ((1 << 36) - 1) == 0 || half == f.4
 }
+
+/// Whether an even and an odd airborne message `dt` apart are one place:
+/// each, read as the newer of the pair, gives the same place, give or take
+/// where the aircraft can have gone between them. Halves that do not agree
+/// decode a whole zone off as often as not: a transponder whose messages
+/// are each a few kilometres off on their own (seen on the shadow, likely
+/// GNSS trouble: an even and the next odd more than ~5.6 km apart decode 6
+/// degrees north or south, and the two readings of such a pair ~3.5 km
+/// apart), or one half from each of two aircraft under one address.
+/// Measured on readsb (tools/parity_probe.py group N): an aircraft whose
+/// odd messages are each 8 km north of its evens, or 0.13 degrees east, so
+/// that every pair agrees on a place a zone off, is never shown, nor one
+/// whose odds fall either side; shown 2.5 to 3.5 s after its first
+/// pairs that agree. Of an aircraft already shown, it holds the last
+/// place and shows none ~60 s on, and never the pairs' place; here the
+/// track goes on as each message alone reads against it, which on the
+/// probe is where the aircraft is.
+fn halves_agree(a: &Aircraft, e: &Cpr, o: &Cpr, dt: Ms, now: Ms) -> bool {
+    match (cpr::global_airborne(e.lat, e.lon, o.lat, o.lon, false), cpr::global_airborne(e.lat, e.lon, o.lat, o.lon, true)) {
+        (Some((l, n)), Some((l2, n2))) => dist_m(l, n, l2, n2) <= reach_m(a, false, now, dt as f64 / 1000.0),
+        _ => false,
+    }
+}
+
 /// How long the aircraft's own pairs may agree with each other on a place
 /// out of the track's reach, with none fitting the track, before the track
 /// is dropped for them. Measured on readsb (--json-reliable 2), a track
@@ -1555,7 +1579,16 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
                 placed
             } else {
                 global = true;
-                cpr::global_airborne(e.lat, e.lon, d.lat, d.lon, c.odd)
+                let f = cpr::global_airborne(e.lat, e.lon, d.lat, d.lon, c.odd);
+                if f.is_some() && !halves_agree(a, &e, &d, now.saturating_sub(other.t), now) {
+                    // no place, and an end to any run of pairs agreeing on
+                    // one (`CONTRA_HOLD`), as a pair of two aircraft's
+                    // halves that decoded to a third place was
+                    a.contra = None;
+                    None
+                } else {
+                    f
+                }
             };
             if fix.is_some() {
                 half = words(&o);
@@ -3639,5 +3672,115 @@ mod tests {
             }
         }
         assert!(far_shown.is_none(), "placed where neither said, first at {:?}", far_shown);
+    }
+
+    /// A message heard by receivers `first`, then each of `others` 5 ms
+    /// apart, as net.rs takes them from a link it opened (as the shadow's
+    /// one is): decoded from the first, a duplicate that confirms what it
+    /// gave from each of the others.
+    fn heard_by(a: &mut Aircraft, frame: &[u8], now: Ms, key: u64, first: u64, others: &[u64]) {
+        let m = modes::decode(frame, |_| true).unwrap();
+        a.by_trusted = true;
+        let r = apply(a, &m, 100, now, first, None, key);
+        a.remember(key, now, r.pos != Pos::None);
+        for (i, &rx) in others.iter().enumerate() {
+            let t = now + 5 * (i as Ms + 1);
+            if let Some(position) = a.duplicate(key, 100, t, rx, true) {
+                a.corroborate_suspect(key, rx, t);
+                if position {
+                    a.confirm_position(rx, t);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pairs_from_halves_that_disagree_do_not_carry_the_aircraft_off() {
+        // Seen on the shadow: a transponder whose every position message
+        // was a few kilometres off on its own, so that an even and the
+        // next odd were often more than ~5.6 km apart and their pair
+        // decoded a whole zone (6 degrees) north or south; read alone
+        // against the track each message was about right. Its place also
+        // stepped ~25 km by itself once. Each message was relayed by two
+        // to four receivers, and each time a second relayed one whose pair
+        // was a zone off the aircraft was moved there (6 degrees north,
+        // then south, then back) while readsb held the last good place and
+        // then showed nothing.
+        let mut failed = vec![];
+        let mut runs = 0;
+        for (receivers, err, glitch) in [(1, 0.045, false), (1, 0.06, true), (2, 0.045, false), (2, 0.06, false), (2, 0.06, true), (3, 0.045, true), (3, 0.06, false), (3, 0.06, true), (4, 0.045, true), (4, 0.06, true)] {
+            for run in 1..=8u64 {
+                runs += 1;
+                let mut seed = 0x2545_F491_4F6C_DD1Du64 ^ run.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ receivers << 40 ^ (err * 1000.0) as u64;
+                let mut rnd = move || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed >> 11) as f64 / (1u64 << 53) as f64
+                };
+                let mut a = Aircraft::new(1, T0);
+                let at = |t: f64| {
+                    let (lat, lon) = probe_at(t);
+                    (lat + if glitch && t >= 60.0 { 0.225 } else { 0.0 }, lon)
+                };
+                let mut n = 0u64;
+                let mut far_shown = None;
+                for k in 2..300u64 {
+                    let t = k as f64 * 0.5;
+                    let odd = k % 2 == 1;
+                    let (lat, lon) = at(t);
+                    // its own error, from 30 s on
+                    let e = if t < 30.0 { 0.0 } else { (rnd() * 2.0 - 1.0) * err };
+                    let now = T0 + (t * 1000.0) as Ms;
+                    n += 1;
+                    // some of the receivers relay it, in no set order
+                    let first = (rnd() * receivers as f64) as u64;
+                    let count = if receivers == 1 { 1 } else { 2 + (rnd() * (receivers - 1) as f64) as u64 };
+                    let rxs: Vec<u64> = (0..count).map(|i| 1 + (first + i) % receivers).collect();
+                    heard_by(&mut a, &enc::airborne_position(1, lat + e, lon, 35000, odd, 11), now, 1000 + n, rxs[0], &rxs[1..]);
+                    if a.pos.valid(now) && a.rel >= 2 && dist_m(a.pos.v.0, a.pos.v.1, lat, lon) > 50_000.0 {
+                        far_shown.get_or_insert((t, a.pos.v));
+                    }
+                }
+                if let Some(f) = far_shown {
+                    failed.push(format!("{receivers} receivers, error {err}, glitch {glitch}, run {run}: shown far off from {f:?}"));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{} of {runs}:\n{}", failed.len(), failed.join("\n"));
+    }
+
+    #[test]
+    fn a_new_aircraft_whose_halves_disagree_is_shown_once_they_agree() {
+        // Measured on readsb (tools/parity_probe.py group N): an aircraft
+        // first heard with each odd message 8 km north of its even, or
+        // south and north in turn, or 0.13 degrees east, is never shown,
+        // though in the first case every pair agrees on a place 6 degrees
+        // south; shown 2.5 to 3.5 s after its halves agree (here at 120 s).
+        for (north, east, either_side) in [(0.07, 0.0, false), (0.07, 0.0, true), (0.0, 0.13, false)] {
+            for receivers in [1u64, 3] {
+                let mut a = Aircraft::new(1, T0);
+                let mut n = 0u64;
+                let mut first_shown = None;
+                for k in 2..340u64 {
+                    let t = k as f64 * 0.5;
+                    let odd = k % 2 == 1;
+                    let (lat, lon) = probe_at(t);
+                    let sign = if either_side && (k / 2) % 2 == 1 { -1.0 } else { 1.0 };
+                    let (dl, dn) = if t < 120.0 && odd { (sign * north, east) } else { (0.0, 0.0) };
+                    let now = T0 + (t * 1000.0) as Ms;
+                    n += 1;
+                    let rxs: Vec<u64> = (0..receivers).map(|i| 1 + (n + i) % receivers).collect();
+                    heard_by(&mut a, &enc::airborne_position(1, lat + dl, lon + dn, 35000, odd, 11), now, 1000 + n, rxs[0], &rxs[1..]);
+                    if a.pos.valid(now) && a.rel >= 2 {
+                        let off = dist_m(a.pos.v.0, a.pos.v.1, lat, lon);
+                        assert!(off < 1_000.0, "north {north}, east {east}, either side {either_side}, {receivers} receivers: shown {off:.0} m off at {t} s");
+                        first_shown.get_or_insert(t);
+                    }
+                }
+                let at = first_shown.unwrap_or_else(|| panic!("north {north}, east {east}, either side {either_side}, {receivers} receivers: never shown"));
+                assert!((120.0..=125.0).contains(&at), "north {north}, east {east}, either side {either_side}, {receivers} receivers: first shown at {at} s");
+            }
+        }
     }
 }
