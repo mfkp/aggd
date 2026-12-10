@@ -20,6 +20,7 @@ def north(km): return (P[0] + km / 111.2, P[1])
 N5, N20, N50 = north(5), north(20), north(50)
 PLACES = {"P": P, "FAR": FAR, "Q": Q, "N5": N5, "N20": N20, "N50": N50}
 TICK = 0.05
+COARSE = False
 
 def hp(s):
     h, p = s.rsplit(":", 1)
@@ -45,7 +46,11 @@ def label(a):
         return "absent"
     if a.get("lat") is None:
         return "nowhere"
+    if COARSE and abs(a["lon"] - P[1]) < 0.01 and -0.01 < a["lat"] - P[0] < 3:
+        return "P~%dkm" % (round((a["lat"] - P[0]) * 111.2 / 5) * 5) if abs(a["lat"] - P[0]) > 0.002 else "P"
     if abs(a["lon"] - P[1]) < 0.01 and -0.01 < a["lat"] - P[0] < 0.1:
+        if COARSE:
+            return "P~%dkm" % (round((a["lat"] - P[0]) * 111.2 / 5) * 5) if abs(a["lat"] - P[0]) > 0.002 else "P"
         return "P%+.1fkm" % ((a["lat"] - P[0]) * 111.2) if abs(a["lat"] - P[0]) > 0.002 else "P"
     best, bd = None, 9e9
     for n, p in PLACES.items():
@@ -133,9 +138,108 @@ case("M", "MLAT 1/s, no gs, 2 km step at 20", [(e[0], e[1], e[2], (0, "")) for e
 case("M", "MLAT 1/s, one 2 km line at 20", seq("mlat", 1.0, 1.0, 42, lambda t: north(2) if 19.5 < t < 20.5 else P), 42)
 case("M", "SBS every 5 s, 2 km step at 21", seq("sbs", 1.0, 5.0, 42, lambda t: P if t < 20 else north(2)), 42)
 
+# An aircraft whose transponder says it is near 0 N 0 E for a while (seen on
+# a Gulf airliner on the shadow), then its real place again.
+AD = (24.40, 55.08)
+ZN = (-0.0136, -0.0516)
+PLACES["AD"] = AD; PLACES["ZN"] = ZN
+def pairs(a, b, place): return sum((pair(float(s), place, 0.5) for s in range(a, b)), [])
+case("Z", "AD to 20, near-zero 20-80, AD from 80", pairs(1, 20, AD) + pairs(20, 80, ZN) + pairs(80, 150, AD), 150)
+case("Z", "near-zero 1-60, AD from 60", pairs(1, 60, ZN) + pairs(60, 130, AD), 130)
+case("Z", "AD to 20, silence, near-zero 110-170, AD from 170", pairs(1, 20, AD) + pairs(110, 170, ZN) + pairs(170, 240, AD), 240)
+case("Z", "AD to 20, near-zero 20-25, AD from 25", pairs(1, 20, AD) + pairs(20, 25, ZN) + pairs(25, 90, AD), 90)
+case("Z", "AD to 20, near-zero 20-80 odd only, AD from 80", pairs(1, 20, AD) + [(float(s) + 0.5, "odd", ZN, 0) for s in range(20, 80)] + pairs(80, 150, AD), 150)
+
+case("Y", "near-zero 1-30, silent 150 s, AD odd at 180, AD pairs from 181", pairs(1, 30, ZN) + [(180.0, "odd", AD, 0)] + pairs(181, 260, AD), 260)
+case("Y", "near-zero 1-30, silent 150 s, AD pairs from 180", pairs(1, 30, ZN) + pairs(180, 260, AD), 260)
+case("Y", "near-zero 1-30, silent 400 s, AD pairs from 430", pairs(1, 30, ZN) + pairs(430, 500, AD), 500)
+case("Y", "near-zero 1-30, silent 400 s, AD odd at 430, AD pairs from 431", pairs(1, 30, ZN) + [(430.0, "odd", AD, 0)] + pairs(431, 500, AD), 500)
+case("Y", "AD 1-30, silent 150 s, AD pairs from 180", pairs(1, 30, AD) + pairs(180, 260, AD), 260)
+
+def every(a, b, step, place): return sum((pair(float(t), place, 0.5) for t in range(a, b, step)), [])
+case("X", "near-zero 1-30, silent 150 s, AD odd at 180, AD 1/s from 181", pairs(1, 30, ZN) + [(180.0, "odd", AD, 0)] + pairs(181, 400, AD), 400)
+case("X", "near-zero 1-30, silent 150 s, AD 1/s from 180", pairs(1, 30, ZN) + pairs(180, 400, AD), 400)
+case("X", "near-zero 1-30, silent 400 s, AD odd at 430, AD 1/s from 431", pairs(1, 30, ZN) + [(430.0, "odd", AD, 0)] + pairs(431, 650, AD), 650)
+case("X", "near-zero 1-30, silent 150 s, AD odd at 180, AD every 3 s from 181", pairs(1, 30, ZN) + [(180.0, "odd", AD, 0)] + every(181, 400, 3, AD), 400)
+case("X", "near-zero 1-30, silent 150 s, AD odd at 180, AD every 6 s from 181", pairs(1, 30, ZN) + [(180.0, "odd", AD, 0)] + every(181, 400, 6, AD), 400)
+
+sbs_shown = [(1.0 + 2 * k, "sbs", P, 0) for k in range(6)]
+case("S", "SBS shown, silent 70 s, one line at P", sbs_shown + [(81.0, "sbs", P, 0)], 142)
+case("S", "SBS shown, silent 70 s, two lines at P 3 s apart", sbs_shown + [(81.0, "sbs", P, 0), (84.0, "sbs", P, 0)], 145)
+case("S", "ADS-B shown, silent 70 s, one pair at P", pairs(1, 12, P) + pair(81.0, P, 0.5), 142)
+case("S", "SBS shown, silent 150 s, one line at P", sbs_shown + [(161.0, "sbs", P, 0)], 222)
+case("S", "SBS shown, silent 150 s, two lines at P 3 s apart", sbs_shown + [(161.0, "sbs", P, 0), (164.0, "sbs", P, 0)], 225)
+case("S", "ADS-B shown, silent 150 s, one pair at P", pairs(1, 12, P) + pair(161.0, P, 0.5), 222)
+case("S", "SBS shown, silent 70 s, one line 20 km north", sbs_shown + [(81.0, "sbs", N20, 0)], 142)
+case("S", "SBS shown, silent 70 s, one line FAR", sbs_shown + [(81.0, "sbs", FAR, 0)], 142)
+
+# Two aircraft under one address (seen on the shadow): one over Rio on a
+# BaseStation feed, the other standing at Henderson NV sending surface
+# positions. Both sides first read the surface messages against Rio.
+RIO = (-22.997, -43.236)
+HEN = (35.978, -115.139)
+PLACES["RIO"] = RIO; PLACES["HEN"] = HEN
+def spairs(a, b, step, place): return sum(([(float(t), "seven", place, 0), (float(t) + 2.5, "sodd", place, 0)] for t in range(a, b, step)), [])
+def sbs_every(a, b, step, place, gs="90.0"): return [(float(t), "sbs", place, (0, gs)) for t in range(a, b, step)]
+case("U", "SBS RIO 1-60, silent 270 s, surface HEN pair/5 s from 330", sbs_every(1, 61, 6, RIO) + spairs(330, 700, 5, HEN), 700)
+case("U", "SBS RIO 1-60, silent 30 s, surface HEN pair/5 s from 90", sbs_every(1, 61, 6, RIO) + spairs(90, 460, 5, HEN), 460)
+case("U", "SBS RIO 1/6 s throughout, surface HEN pair/5 s from 90", sbs_every(1, 700, 6, RIO) + spairs(90, 700, 5, HEN), 700)
+case("U", "SBS RIO 1-60, silent 270 s, surface RIO pair/5 s from 330", sbs_every(1, 61, 6, RIO) + spairs(330, 700, 5, RIO), 700)
+case("U", "SBS RIO 1-60, silent 270 s, surface HEN even only /5 s from 330", sbs_every(1, 61, 6, RIO) + [(float(t), "seven", HEN, 0) for t in range(330, 700, 5)], 700)
+case("U", "surface HEN pair/5 s from 1, nothing before", spairs(1, 300, 5, HEN), 300)
+
+# One bad half held for pairing: an even message from elsewhere, then the
+# aircraft's own odd messages, each of which pairs with that even into the
+# same wrong place (12 and 14 odd zones off, seen on the shadow).
+def odds(a, b, place, off=0.5): return [(float(t) + off, "odd", place, 0) for t in range(a, b)]
+case("V", "new: even FAR at 1, odd P 1.5-8.5 each s, pairs P from 10", [(1.0, "even", FAR, 0)] + odds(1, 9, P) + pairs(10, 60, P), 60)
+case("V", "new: even FAR at 1, one odd P at 1.5, pairs P from 4", [(1.0, "even", FAR, 0), (1.5, "odd", P, 0)] + pairs(4, 60, P), 60)
+case("V", "P pairs 1-30, even FAR at 30, odd P 30.5-37.5, pairs P from 39", pairs(1, 30, P) + [(30.0, "even", FAR, 0)] + odds(30, 38, P) + pairs(39, 120, P), 120)
+case("V", "P pairs 1-30 + SBS P /10 s, even FAR at 30, odd P 30.5-37.5, pairs P from 39", pairs(1, 30, P) + [(float(t) + 0.3, "sbs", P, 0) for t in range(5, 30, 10)] + [(30.0, "even", FAR, 0)] + odds(30, 38, P) + pairs(39, 120, P), 120)
+case("V", "P pairs /4 s 1-30 + SBS P between, even FAR at 30, odd P 30.5-37.5, pairs P from 39", every(1, 30, 4, P) + [(float(t), "sbs", P, 0) for t in range(3, 30, 4)] + [(30.0, "even", FAR, 0)] + odds(30, 38, P) + pairs(39, 120, P), 120)
+
+# The same with an aircraft under way (its words change with every message,
+# as in the air), new or back after 150 s of silence, as on the shadow.
+def mv(t): return north(0.03 * t)
+def mpairs(a, b): return sum((pair(float(t), mv(t), 0.5) for t in range(a, b)), [])
+def modds(a, b): return [(float(t) + 0.5, "odd", mv(t + 0.5), 0) for t in range(a, b)]
+case("W", "new: even FAR at 1, odds 1.5-8.5, pairs from 10", [(1.0, "even", FAR, 0)] + modds(1, 9) + mpairs(10, 120), 120)
+case("W", "new: even FAR at 1, one odd at 1.5, pairs from 4", [(1.0, "even", FAR, 0), (1.5, "odd", mv(1.5), 0)] + mpairs(4, 120), 120)
+case("W", "pairs 1-30, silent 150 s, even FAR at 180, odds 180.5-187.5, pairs from 189", mpairs(1, 30) + [(180.0, "even", FAR, 0)] + modds(180, 188) + mpairs(189, 330), 330)
+case("W", "pairs 1-30, silent 150 s, even FAR at 180, one odd, pairs from 183", mpairs(1, 30) + [(180.0, "even", FAR, 0), (180.5, "odd", mv(180.5), 0)] + mpairs(183, 330), 330)
+case("W", "pairs 1-30, silent 150 s, pairs from 180", mpairs(1, 30) + mpairs(180, 330), 330)
+case("W", "pairs 1-30, silent 150 s, even FAR at 180, odds 180.5-187.5, pairs every 3 s from 189", mpairs(1, 30) + [(180.0, "even", FAR, 0)] + modds(180, 188) + sum((pair(float(t), mv(t), 0.5) for t in range(189, 330, 3)), []), 330)
+
+# How old a place readsb still reads one message alone against: an airliner
+# under way (250 m/s north), heard in pairs to 30 s, silent, then odd
+# messages only. MARK: when the lone messages begin; "fresh" is the first
+# time after it that each side's seen_pos is under 1.5 s.
+MARK = {}
+def fast(t): return north(0.03 * t)
+def fpairs(a, b): return sum((pair(float(t), fast(t), 0.5) for t in range(a, b)), [])
+for gap in (3, 8, 15, 25, 40, 70, 150):
+    case("L", f"pairs 1-30, silent {gap} s, lone odds 1/s", fpairs(1, 30) + [(float(t) + 0.5, "odd", fast(t + 0.5), 0) for t in range(29 + gap, 29 + gap + 40)], 29 + gap + 45)
+    MARK[f"L: pairs 1-30, silent {gap} s, lone odds 1/s"] = 29.5 + gap
+for gap in (15, 70):
+    case("L", f"pairs 1-30, silent {gap} s, lone evens 1/s", fpairs(1, 30) + [(float(t), "even", fast(t), 0) for t in range(30 + gap, 30 + gap + 40)], 30 + gap + 45)
+    MARK[f"L: pairs 1-30, silent {gap} s, lone evens 1/s"] = 30.0 + gap
+
+# A track placed by a BaseStation feed when a bad half arrives: the
+# aircraft's own odd messages, each paired with one even from elsewhere,
+# agree with one another on a place it cannot be.
+def msbs(a, b, step=1): return [(float(t) + 0.3, "sbs", mv(t + 0.3), 0) for t in range(a, b, step)]
+case("T", "SBS 1/s 1-60, even FAR at 30, odds 30.5-37.5", msbs(1, 60) + [(30.0, "even", FAR, 0)] + modds(30, 38), 70)
+case("T", "SBS 1/s 1-60, even FAR at 30, odds 30.5-37.5, pairs from 39", msbs(1, 60) + [(30.0, "even", FAR, 0)] + modds(30, 38) + mpairs(39, 60), 70)
+case("T", "pairs 1-20, SBS 1/s 20-60, even FAR at 30, odds 30.5-37.5", mpairs(1, 20) + msbs(20, 60) + [(30.0, "even", FAR, 0)] + modds(30, 38), 70)
+case("T", "pairs 1-20, SBS every 5 s 20-60, even FAR at 30, odds 30.5-37.5", mpairs(1, 20) + msbs(20, 60, 5) + [(30.0, "even", FAR, 0)] + modds(30, 38), 70)
+case("T", "SBS 1/s 1-60, odd FAR at 30, evens 30.5-37.5", msbs(1, 60) + [(30.0, "odd", FAR, 0)] + [(float(t) + 0.5, "even", mv(t + 0.5), 0) for t in range(30, 38)], 70)
+case("T", "SBS 1/s 1-60, one far pair at 30 (control)", msbs(1, 60) + pair(30.0, FAR, 0.5), 70)
+
 def main():
     rb, rs, rm, rj, cb, cs, cm, cj, bench, run = sys.argv[1:11]
     groups = sys.argv[11] if len(sys.argv) > 11 else "ABCDEFGHIJ"
+    global COARSE
+    COARSE = groups in ("W", "L", "T")
     run = int(run)
     cases = {n: c for n, c in CASES.items() if c[0] in groups}
     lst = socket.socket()
@@ -171,13 +275,13 @@ def main():
         h = "%X%01X%04X" % (0xB, run, i)
         hexes[n] = h.lower()
         for e in cases[n][1]:
-            if e[1] in ("even", "odd"):
+            if e[1] in ("even", "odd", "seven", "sodd"):
                 frames(h, e[2])
         frames(h, P)
     queue = []
     for n, (g, evs, end) in cases.items():
         h = hexes[n]
-        beast_times = [e[0] for e in evs if e[1] in ("even", "odd")]
+        beast_times = [e[0] for e in evs if e[1] in ("even", "odd", "seven", "sodd")]
         if beast_times:
             for s in range(int(min(beast_times)), int(max(beast_times)) + 1):
                 queue.append((float(s) + 0.01, n, "df11", P, 0))
@@ -190,6 +294,7 @@ def main():
     last = {}
     log = {n: [] for n in cases}
     minsp = {n: [None, None] for n in cases}
+    fresh = {n: [None, None] for n in cases}
     next_sample = 0.25
     while True:
         el = time.time() - t0
@@ -200,10 +305,11 @@ def main():
             t, n, kind, place, extra = queue[qi]
             qi += 1
             h = hexes[n]
-            if kind in ("even", "odd", "df11"):
+            if kind in ("even", "odd", "df11", "seven", "sodd"):
                 g = frames(h.upper(), place)
                 ticks = int(time.time() * 12e6) & 0xFFFFFFFFFFFF
-                b = beast(g["df11"] if kind == "df11" else g["pos_even" if kind == "even" else "pos_odd"], ticks)
+                fk = {"df11": "df11", "even": "pos_even", "odd": "pos_odd", "seven": "surface_even", "sodd": "surface_odd"}[kind]
+                b = beast(g[fk], ticks)
                 if kind == "even":
                     b += beast(g["velocity"], ticks + 600)
                 bufs["beast"][0] += b
@@ -226,6 +332,9 @@ def main():
                 ra = r.get(h) if r is not None else "skip"
                 ca = c.get(h) if c is not None else "skip"
                 for j, a in enumerate((ra, ca)):
+                    mk = globals().get("MARK", {}).get(n)
+                    if mk is not None and el > mk and isinstance(a, dict) and a.get("seen_pos") is not None and a["seen_pos"] < 1.5 and fresh[n][j] is None:
+                        fresh[n][j] = round(el - mk, 2)
                     if isinstance(a, dict) and a.get("seen_pos") is not None and el > 6:
                         minsp[n][j] = a["seen_pos"] if minsp[n][j] is None else min(minsp[n][j], a["seen_pos"])
                 now = (label(ra) if ra != "skip" else last.get(n, ("?", "?"))[0], label(ca) if ca != "skip" else last.get(n, ("?", "?"))[1])
@@ -240,6 +349,8 @@ def main():
             seq = [(t, x[j], sp[j]) for i, (t, x, sp) in enumerate(log[n]) if i == 0 or log[n][i - 1][1][j] != x[j]]
             ms = minsp[n][j]
             print(f"   {who}: " + "  ".join(f"{t:.2f} {x}" + (f"({s:.1f})" if s is not None else "") for t, x, s in seq) + (f"   min seen_pos {ms:.1f}" if ms is not None else ""))
+            if n in globals().get("MARK", {}):
+                print(f"      {who} fresh after the lone messages began: {fresh[n][j]}")
         sys.stdout.flush()
 
 main()

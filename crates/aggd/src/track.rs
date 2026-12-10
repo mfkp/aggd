@@ -248,8 +248,16 @@ pub struct Aircraft {
     /// behind the track
     outvoted: u8,
     /// position fixes from an even and an odd message that fitted the
-    /// track, since it began: after a few the track is established
+    /// track, since it began: after a few the track is established. A fix
+    /// whose older half is the one the last counted fix was paired with
+    /// adds nothing (see `glob_half`).
     pos_globals: u8,
+    /// the older half (`words`) of the last fix counted in `pos_globals`,
+    /// `NO_HALF` if none. Fixes in a row normally pair alternately with
+    /// an even and an odd; one bad message paired with each of the next
+    /// several of the other kind gives fixes that agree only because they
+    /// share it.
+    glob_half: u64,
     /// the track was dropped for messages from elsewhere: the next fix
     /// needs a second to agree before it places the aircraft
     restarted: bool,
@@ -272,8 +280,9 @@ pub struct Aircraft {
     blame_due: ([u64; 4], u8),
     /// a decoded position that a place solved elsewhere could not have
     /// led to, waiting for another of the aircraft's messages to agree:
-    /// (lat, lon, time, frame key)
-    far: Option<(f64, f64, Ms, u64)>,
+    /// (lat, lon, time, frame key, the other half's `words` if it came
+    /// from a pair, else `NO_HALF`)
+    far: Option<(f64, f64, Ms, u64, u64)>,
     /// the aircraft's own pairs that place it far from the track, agreeing
     /// with each other, while no pair has fitted the track: (lat, lon,
     /// first, last, frame key). See `CONTRA_HOLD`.
@@ -422,6 +431,7 @@ impl Aircraft {
             pos_bad: 0,
             outvoted: 0,
             pos_globals: 0,
+            glob_half: NO_HALF,
             restarted: false,
             rel: 0,
             rel_t: 0,
@@ -578,6 +588,7 @@ impl Aircraft {
         }
         self.pos_confirmed = 0;
         self.pos_globals = 0;
+        self.glob_half = NO_HALF;
         self.restarted = true;
         self.far = None;
         self.contra = None;
@@ -630,6 +641,7 @@ impl Aircraft {
         }
         adopt(self, s.lat, s.lon, &s.cpr, s.src, now, s.rx, false);
         self.pos_globals = 1;
+        self.glob_half = NO_HALF;
         self.pos_confirmed = now;
         self.pos_wit = [(0, 0); 6];
         for w in &s.wit[..s.n as usize] {
@@ -1350,6 +1362,36 @@ fn out_of_reach(a: &Aircraft, lat: f64, lon: f64, src: Source, now: Ms) -> bool 
 const SOLVED_SLACK_M: f64 = 20_000.0;
 /// How long a far decode waits for another to agree with it.
 const FAR_HOLD: Ms = 10_000;
+
+/// No message: a fix read from one message alone has no other half.
+const NO_HALF: u64 = u64::MAX;
+
+/// What a position message says, without when (the low bits of its key
+/// in `position`).
+fn words(c: &Cpr) -> u64 {
+    c.lat as u64 | (c.lon as u64) << 17 | (c.odd as u64) << 34 | (c.surface as u64) << 35
+}
+
+/// Whether a fix (from the message with frame key `key`, paired with
+/// `half`, or `NO_HALF` for one read against the position) agrees with the
+/// held far fix `f` only because of something both rest on: the same
+/// message, the same other half, or, read one message at a time, the same
+/// place they were both read against. Two cases seen:
+/// - An aircraft placed by a BaseStation feed, one even message from
+///   elsewhere, then its own odds (the probe, tools/parity_probe.py group
+///   T): each odd paired with that even decoded 7,800 km off and agreed
+///   with the last, and the aircraft was moved there.
+/// - A feed's place 1,900 km from where the aircraft's own messages put
+///   it (seen on the shadow), the messages heard one by one
+///   receiver each: two evens, each read against the feed's place, landed
+///   a whole number of zones from the truth, beside each other, and the
+///   aircraft was shown there for nine minutes.
+/// In the usual run the next pair shares a message too, but as the newer
+/// half of one and the older of the other: each has been checked against
+/// another.
+fn shares(f: (f64, f64, Ms, u64, u64), key: u64, half: u64) -> bool {
+    (key ^ f.3) & ((1 << 36) - 1) == 0 || half == f.4
+}
 /// How long the aircraft's own pairs may agree with each other on a place
 /// out of the track's reach, with none fitting the track, before the track
 /// is dropped for them. Measured on readsb (--json-reliable 2), a track
@@ -1396,7 +1438,7 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
         return Pos::None;
     }
     // The same transmission arrives once per receiver that heard it.
-    let key = c.lat as u64 | (c.lon as u64) << 17 | (c.odd as u64) << 34 | (c.surface as u64) << 35 | (now / 16_384) << 36;
+    let key = words(c) | (now / 16_384) << 36;
     let key_prev = key.wrapping_sub(1 << 36);
     if a.recent_cpr.iter().any(|&k| k == key || k == key_prev) {
         if !a.pos_valid(now) {
@@ -1462,6 +1504,8 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
     let mut global = false;
     // read against where it was, from one message alone
     let mut local = false;
+    // the other half, for a fix from a pair (`shares`)
+    let mut half = NO_HALF;
     if let Some(o) = other.c {
         if o.surface == c.surface && now.saturating_sub(other.t) <= window {
             let (e, d) = if c.odd { (o, *c) } else { (*c, o) };
@@ -1513,6 +1557,9 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
                 global = true;
                 cpr::global_airborne(e.lat, e.lon, d.lat, d.lon, c.odd)
             };
+            if fix.is_some() {
+                half = words(&o);
+            }
         }
     }
     // One message alone places the aircraft relative to where it last
@@ -1523,6 +1570,7 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
         news = false;
         fix = cpr::local(c.lat, c.lon, c.odd, c.surface, a.pos.v.0, a.pos.v.1);
         local = true;
+        half = NO_HALF;
     }
     let Some((mut lat, mut lon)) = fix else { return Pos::None };
 
@@ -1540,13 +1588,15 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
     if global && !a.restarted && a.pos.src >= Source::Tisb && a.pos.src != Source::Invalid && now.saturating_sub(a.pos.t) < 120_000 {
         let dt = now.saturating_sub(a.pos.t) as f64 / 1000.0;
         if dist_m(a.pos.v.0, a.pos.v.1, lat, lon) > reach_m(a, c.surface, now, dt) {
-            if let Some((clat, clon, last, ckey)) = held_against(a, lat, lon, false, now, key) {
+            if let Some((clat, clon, last, _)) = held_against(a, lat, lon, false, now, key) {
                 a.start_over();
                 // the track's messages, said again, no longer renew it
                 a.recent_cpr = [u64::MAX; 6];
                 // and this pair agrees with the last (another message, or the
-                // same said again)
-                a.far = Some((clat, clon, last, if (ckey ^ key) & ((1 << 36) - 1) != 0 { ckey } else { !key }));
+                // same said again): held as from no message this one could
+                // share (`shares`), as the pairs before it were heard over
+                // `CONTRA_HOLD`
+                a.far = Some((clat, clon, last, !key, NO_HALF));
             }
         }
     }
@@ -1556,7 +1606,7 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
         let reach = reach_m(a, c.surface, now, dt);
         if dist_m(a.pos.v.0, a.pos.v.1, lat, lon) > reach {
             if let Some((l, o)) = cpr::local(c.lat, c.lon, c.odd, c.surface, a.pos.v.0, a.pos.v.1).filter(|&(l, o)| dist_m(a.pos.v.0, a.pos.v.1, l, o) <= reach) {
-                (lat, lon, global, news, local) = (l, o, false, false, true);
+                (lat, lon, global, news, local, half) = (l, o, false, false, true, NO_HALF);
             }
         }
     }
@@ -1564,12 +1614,12 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
     // be two aircraft's, so the first fix waits for a second, from
     // another message, that agrees with it.
     if a.restarted && global {
-        let agreed = a.far.map_or(false, |(flat, flon, ft, fkey)| {
-            let since = now.saturating_sub(ft);
-            (fkey ^ key) & ((1 << 36) - 1) != 0 && since <= FAR_HOLD && dist_m(flat, flon, lat, lon) <= reach_m(a, false, now, since as f64 / 1000.0)
+        let agreed = a.far.map_or(false, |f| {
+            let since = now.saturating_sub(f.2);
+            !shares(f, key, half) && since <= FAR_HOLD && dist_m(f.0, f.1, lat, lon) <= reach_m(a, false, now, since as f64 / 1000.0)
         });
         if !agreed {
-            a.far = Some((lat, lon, now, key));
+            a.far = Some((lat, lon, now, key, half));
             return Pos::None;
         }
     }
@@ -1583,12 +1633,12 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
     if !a.restarted && a.pos.src != Source::Invalid && a.pos.src < Source::Tisb && now.saturating_sub(a.pos.t) < 120_000 {
         let dt = now.saturating_sub(a.pos.t) as f64 / 1000.0;
         if dist_m(a.pos.v.0, a.pos.v.1, lat, lon) > reach_m(a, c.surface, now, dt) + SOLVED_SLACK_M {
-            let agreed = a.far.map_or(false, |(flat, flon, ft, fkey)| {
-                let since = now.saturating_sub(ft);
-                (fkey ^ key) & ((1 << 36) - 1) != 0 && since <= FAR_HOLD && dist_m(flat, flon, lat, lon) <= reach_m(a, c.surface, now, since as f64 / 1000.0)
+            let agreed = a.far.map_or(false, |f| {
+                let since = now.saturating_sub(f.2);
+                !shares(f, key, half) && since <= FAR_HOLD && dist_m(f.0, f.1, lat, lon) <= reach_m(a, c.surface, now, since as f64 / 1000.0)
             });
             if !agreed {
-                a.far = Some((lat, lon, now, key));
+                a.far = Some((lat, lon, now, key, half));
                 return Pos::None;
             }
         }
@@ -1675,7 +1725,11 @@ fn position(a: &mut Aircraft, c: &Cpr, src: Source, now: Ms, rx: u64, rx_ref: Op
         a.pos_globals = 0;
     }
     if global {
-        a.pos_globals = a.pos_globals.saturating_add(1);
+        // one half paired again and again counts once (`glob_half`)
+        if a.pos_globals == 0 || half != a.glob_half {
+            a.pos_globals = a.pos_globals.saturating_add(1);
+        }
+        a.glob_half = half;
     }
     // only a message that was believed can be confirmed by its repeats
     a.recent_cpr[a.recent_i as usize % 6] = key;
@@ -3448,5 +3502,142 @@ mod tests {
         assert_eq!(a.alt_baro.get(T0), None);
         feed(&mut a, &enc::df0(1, 36000), T0 + 1000);
         assert_eq!(a.alt_baro.get(T0 + 1000), Some(36000));
+    }
+
+    /// The probe's aircraft (tools/parity_probe.py groups T and W): from
+    /// Rome northwards at 30 m/s.
+    fn probe_at(t: f64) -> (f64, f64) {
+        (41.90 + 0.03 * t / 111.2, 12.50)
+    }
+
+    /// A frame as net.rs takes it: decoded from the first receiver to
+    /// relay it; each copy from `copies` more receivers, 5 ms apart, a
+    /// duplicate that confirms what it gave.
+    fn heard(a: &mut Aircraft, frame: &[u8], now: Ms, key: u64, copies: u64) -> Applied {
+        let m = modes::decode(frame, |_| true).unwrap();
+        let r = apply(a, &m, 100, now, 1, None, key);
+        a.remember(key, now, r.pos != Pos::None);
+        for c in 0..copies {
+            let t = now + 5 * (c + 1);
+            if let Some(position) = a.duplicate(key, 100, t, 2 + c, true) {
+                a.corroborate_suspect(key, 2 + c, t);
+                if position {
+                    a.confirm_position(2 + c, t);
+                }
+            }
+        }
+        r
+    }
+
+    #[test]
+    fn one_half_from_elsewhere_paired_with_each_of_its_own_moves_nothing() {
+        // On the probe: an aircraft placed by a BaseStation feed each
+        // second, one even message encoded in Texas, then its own odds
+        // (or the other way about). Each of its halves paired with that
+        // one decoded 7,800 km off, and each agreed with the last because
+        // they all rested on it: the aircraft was moved there, the odds
+        // read one at a time against it kept it there, and its own pairs,
+        // when they came, were refused (nowhere from 32 s to the end, 70 s;
+        // readsb jumped 150 km and was back 5.5 s after the pairs began).
+        let far = (35.0, -100.0);
+        for (bad_odd, pairs, copies) in [(false, false, 0), (false, true, 0), (true, false, 0), (true, true, 0), (false, true, 1), (true, true, 2)] {
+            let mut a = Aircraft::new(1, T0);
+            let mut ev: Vec<(Ms, u8, (f64, f64))> = vec![];
+            for k in 1..60u64 {
+                ev.push((T0 + k * 1000 + 300, 0, probe_at(k as f64 + 0.3)));
+            }
+            ev.push((T0 + 30_000, if bad_odd { 2 } else { 1 }, far));
+            for k in 30..38u64 {
+                ev.push((T0 + k * 1000 + 500, if bad_odd { 1 } else { 2 }, probe_at(k as f64 + 0.5)));
+            }
+            if pairs {
+                for k in 39..60u64 {
+                    ev.push((T0 + k * 1000, 1, probe_at(k as f64)));
+                    ev.push((T0 + k * 1000 + 500, 2, probe_at(k as f64 + 0.5)));
+                }
+            }
+            ev.sort_by_key(|e| e.0);
+            for (n, &(now, kind, (lat, lon))) in ev.iter().enumerate() {
+                if kind == 0 {
+                    let e = External { source: Source::Sbs, pos: Some((lat, lon)), gs: Some(450.0), track: Some(90.0), ..Default::default() };
+                    apply_external(&mut a, &e, now, now);
+                } else {
+                    heard(&mut a, &enc::airborne_position(1, lat, lon, 35000, kind == 2, 11), now, 1000 + n as u64, copies);
+                }
+                let truth = probe_at((now - T0) as f64 / 1000.0);
+                let off = dist_m(a.pos.v.0, a.pos.v.1, truth.0, truth.1);
+                assert!(off < 5_000.0, "bad odd {bad_odd}, pairs {pairs}, copies {copies}: {off:.0} m off at {} ms", now - T0);
+            }
+            assert_eq!(a.pos.src, if pairs { Source::Adsb } else { Source::Sbs }, "bad odd {bad_odd}, pairs {pairs}, copies {copies}");
+        }
+    }
+
+    #[test]
+    fn a_new_aircraft_placed_from_one_bad_half_gives_way_to_its_own_pairs() {
+        // On the probe: the first even heard encoded in Texas, then the
+        // aircraft's own odds, then its pairs from 10 s. readsb showed it
+        // in the right place at 18 s; the odds, each paired with that even,
+        // had made the Texas fix a track that read the pairs' halves into
+        // it, and it was shown nowhere until 73 s (`CONTRA_HOLD`). (On the
+        // probe readsb showed it at 28.5 s, aggd now at 16 s.)
+        let far = (35.0, -100.0);
+        // (each message heard by one receiver, by two, by three)
+        for copies in 0..3u64 {
+        let mut a = Aircraft::new(1, T0);
+        let mut ev: Vec<(Ms, bool, (f64, f64))> = vec![(T0 + 1000, false, far)];
+        for k in 1..9u64 {
+            ev.push((T0 + k * 1000 + 500, true, probe_at(k as f64 + 0.5)));
+        }
+        for k in 10..40u64 {
+            ev.push((T0 + k * 1000, false, probe_at(k as f64)));
+            ev.push((T0 + k * 1000 + 500, true, probe_at(k as f64 + 0.5)));
+        }
+        let mut shown_right = None;
+        for (n, &(now, odd, (lat, lon))) in ev.iter().enumerate() {
+            heard(&mut a, &enc::airborne_position(1, lat, lon, 35000, odd, 11), now, 1000 + n as u64, copies);
+            let truth = probe_at((now - T0) as f64 / 1000.0);
+            let off = dist_m(a.pos.v.0, a.pos.v.1, truth.0, truth.1);
+            // what --json-reliable 2 puts out
+            if a.pos.valid(now) && a.rel >= 2 {
+                assert!(off < 1_000.0, "copies {copies}: shown {off:.0} m off at {} ms", now - T0);
+                shown_right.get_or_insert(now - T0);
+            }
+        }
+        let at = shown_right.unwrap_or_else(|| panic!("copies {copies}: never shown"));
+        // (16 s heard by one receiver, 22 s by two or three: readsb 28.5)
+        assert!(at <= 25_000, "copies {copies}: first shown at {at} ms");
+        }
+    }
+
+    #[test]
+    fn single_messages_read_against_a_wrong_solved_place_do_not_move_it() {
+        // Seen on the shadow: a BaseStation feed had the
+        // aircraft over central Mexico; its own messages, heard one here
+        // and one there, put it over the Gulf of California. Each, read
+        // against the feed's place, lands a whole number of zones from the
+        // truth beside it (16.2 -96.7), and the second agreed with the
+        // first: shown there for nine minutes. readsb showed the truth.
+        let ghost = (18.6, -99.9);
+        let truth = (28.4, -113.2);
+        let mut a = Aircraft::new(1, T0);
+        let mut far_shown = None;
+        for k in 0..120u64 {
+            let now = T0 + k * 1000;
+            if k % 2 == 0 {
+                let e = External { source: Source::Sbs, pos: Some((ghost.0 + k as f64 * 1e-4, ghost.1)), gs: Some(450.0), ..Default::default() };
+                apply_external(&mut a, &e, now, now);
+            }
+            if k >= 10 {
+                // one message per receiver, two of a kind in a row: none of them pairs
+                let m = modes::decode(&enc::airborne_position(1, truth.0 + k as f64 * 1e-4, truth.1, 39000, k % 4 >= 2, 11), |_| true).unwrap();
+                apply(&mut a, &m, 100, now + 300, 100 + k, None, 5000 + k);
+            }
+            let off_truth = dist_m(a.pos.v.0, a.pos.v.1, truth.0, truth.1);
+            let off_ghost = dist_m(a.pos.v.0, a.pos.v.1, ghost.0, ghost.1);
+            if a.pos.valid(now) && off_truth > 50_000.0 && off_ghost > 50_000.0 {
+                far_shown.get_or_insert((k, a.pos.v));
+            }
+        }
+        assert!(far_shown.is_none(), "placed where neither said, first at {:?}", far_shown);
     }
 }
