@@ -21,6 +21,7 @@ N5, N20, N50 = north(5), north(20), north(50)
 PLACES = {"P": P, "FAR": FAR, "Q": Q, "N5": N5, "N20": N20, "N50": N50}
 TICK = 0.05
 COARSE = False
+COARSE_FAR = False   # far places to the whole degree (group O: they move)
 
 def hp(s):
     h, p = s.rsplit(":", 1)
@@ -57,6 +58,8 @@ def label(a):
         d = abs(a["lat"] - p[0]) + abs(a["lon"] - p[1])
         if d < bd:
             best, bd = n, d
+    if COARSE_FAR and bd >= 0.02:
+        return "%.0f,%.0f" % (a["lat"], a["lon"])
     return best if bd < 0.02 else "%.2f,%.2f" % (a["lat"], a["lon"])
 
 # A case is a list of events (t seconds, kind, place, extra):
@@ -256,11 +259,63 @@ case("N", "SBS every 2 s 1-200, odd 8 km north from 20", [(float(t) + 0.3, "sbs"
 case("N", "SBS every 2 s 1-200, odd 0.13 deg east from 20", [(float(t) + 0.3, "sbs", mv(t + 0.3), 0) for t in range(1, 200, 2)] + npairs(20, 200, never, 0.13), 200)
 case("N", "pairs 1-30, odd 0.13 deg east 30-200", mpairs(1, 30) + npairs(30, 200, never, 0.13), 200)
 
+# A transponder that starts saying a far place in good, agreeing pairs (as
+# under GNSS spoofing, seen on the shadow: Lima, near 0,0, one longitude zone
+# west) while the BaseStation feed goes on placing the aircraft where it is.
+# The far place moves on with the aircraft. W700: 700 km west.
+def west(km): return lambda t: (mv(t)[0], mv(t)[1] - km / (111.2 * 0.7443))
+def up(km): return lambda t: (mv(t)[0] + km / 111.2, mv(t)[1])
+def fixed(p): return lambda t: p
+def fpairs_at(a, b, step, place_at): return sum((pair(float(t), place_at(t), 0.5) for t in range(a, b, step)), [])
+for nm, far in (("W700", west(700)), ("FAR", fixed(FAR))):
+    for step in (1, 5):
+        case("O", f"SBS 1/s throughout, ADS-B {nm} every {step} s from 30", msbs(1, 330) + fpairs_at(30, 330, step, far), 330)
+    case("O", f"SBS 1/s throughout, ADS-B {nm} 1/s 30-90, then none", msbs(1, 330) + fpairs_at(30, 90, 1, far), 330)
+    case("O", f"SBS 1/s to 30, ADS-B {nm} 1/s from 30", msbs(1, 30) + fpairs_at(30, 200, 1, far), 200)
+    case("O", f"SBS 1/s and pairs 1/s to 30, SBS on, ADS-B {nm} 1/s from 30", msbs(1, 330) + mpairs(1, 30) + fpairs_at(30, 330, 1, far), 330)
+for km in (100, 700, 1500, 3000):
+    for step in (1, 5):
+        case("O", f"pairs 1/s to 30, pairs {km} km north every {step} s from 30", mpairs(1, 30) + fpairs_at(30, 330, step, up(km)), 330)
+
+# What readsb counts before a far place takes over from a feed's: messages
+# or pairs, over long gaps, and against MLAT.
+def falt(a, b, place_at): return [(float(t), "even" if t % 2 == 0 else "odd", place_at(t), 0) for t in range(a, b)]
+def mlat_every(a, b, step=1): return [(float(t) + 0.3, "mlat", mv(t + 0.3), 0) for t in range(a, b, step)]
+case("Q", "SBS 1/s, ADS-B W700 one message a second (even, odd, ...) from 30", msbs(1, 200) + falt(30, 200, west(700)), 200)
+case("Q", "SBS 1/s, ADS-B W700 pairs every 15 s from 30", msbs(1, 700) + fpairs_at(30, 700, 15, west(700)), 700)
+case("Q", "SBS 1/s, ADS-B W700 pairs every 30 s from 30", msbs(1, 700) + fpairs_at(30, 700, 30, west(700)), 700)
+case("Q", "SBS every 5 s, ADS-B W700 pairs 1/s from 30", msbs(1, 200, 5) + fpairs_at(30, 200, 1, west(700)), 200)
+case("Q", "MLAT 1/s, ADS-B W700 pairs 1/s from 30", mlat_every(1, 200) + fpairs_at(30, 200, 1, west(700)), 200)
+case("Q", "MLAT 1/s, ADS-B FAR pairs 1/s from 30", mlat_every(1, 200) + fpairs_at(30, 200, 1, fixed(FAR)), 200)
+case("Q", "SBS 1/s, ADS-B W700 pairs 1/s 30-39, none 40-99, 1/s from 100", msbs(1, 250) + fpairs_at(30, 40, 1, west(700)) + fpairs_at(100, 250, 1, west(700)), 250)
+case("Q", "SBS 1/s, ADS-B 100 km north pairs 1/s from 30", msbs(1, 200) + fpairs_at(30, 200, 1, up(100)), 200)
+case("Q", "SBS 1/s, ADS-B 3000 km north pairs 1/s from 30", msbs(1, 200) + fpairs_at(30, 200, 1, up(3000)), 200)
+case("Q", "SBS 1/s, ADS-B W3000 pairs 1/s from 30", msbs(1, 200) + fpairs_at(30, 200, 1, west(3000)), 200)
+case("Q", "SBS 1/s, ADS-B FAR pairs every 2 s from 30", msbs(1, 300) + fpairs_at(30, 300, 2, fixed(FAR)), 300)
+for gap in (20, 30, 40, 50):
+    case("P", f"SBS 1/s, ADS-B W700 pairs 1/s 30-39, none for {gap} s, 1/s after", msbs(1, 250) + fpairs_at(30, 40, 1, west(700)) + fpairs_at(40 + gap, 250, 1, west(700)), 250)
+# How near the messages read alone must land for readsb to hold (MLAT
+# 23 to 130 km, BaseStation 153 to 228 km so far): W727 reads 34-50 km
+# from the solved place, W750 57-73, W785 92-108, W850 157-173, W870
+# 177-193, W890 197-213.
+for km in (727, 750, 785):
+    case("m", f"MLAT 1/s, ADS-B W{km} pairs 1/s from 30", mlat_every(1, 150) + fpairs_at(30, 150, 1, west(km)), 150)
+for km in (850, 870, 890):
+    case("m", f"SBS 1/s, ADS-B W{km} pairs 1/s from 30", msbs(1, 150) + fpairs_at(30, 150, 1, west(km)), 150)
+# One parity reads near the feed's place and the other not (as seen on the
+# shadow: an aircraft over the Ukrainian border saying Lima, its evens 133
+# km from the feed's place read alone, its odds 348 km): 5,100 km off,
+# evens read 140 km away, odds 268 km.
+MIX = (41.90 + 0.9 / 111.2 - 2600 / 111.2, 12.50 - 3850 / (111.2 * 0.7443))
+case("z", "SBS 1/s, ADS-B MIX (evens read near, odds not) pairs 1/s from 30", msbs(1, 150) + fpairs_at(30, 150, 1, fixed(MIX)), 150)
+case("z", "SBS 1/s, ADS-B MIX pairs every 5 s from 30", msbs(1, 250) + fpairs_at(30, 250, 5, fixed(MIX)), 250)
+
 def main():
     rb, rs, rm, rj, cb, cs, cm, cj, bench, run = sys.argv[1:11]
     groups = sys.argv[11] if len(sys.argv) > 11 else "ABCDEFGHIJ"
-    global COARSE
-    COARSE = groups in ("W", "L", "T", "N") and not os.environ.get("PROBE_FINE")
+    global COARSE, COARSE_FAR
+    COARSE = groups in ("W", "L", "T", "N", "O", "Q", "P", "m", "z") and not os.environ.get("PROBE_FINE")
+    COARSE_FAR = COARSE and groups in ("O", "Q", "P", "m", "z")
     run = int(run)
     cases = {n: c for n, c in CASES.items() if c[0] in groups}
     lst = socket.socket()
