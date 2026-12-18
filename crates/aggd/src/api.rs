@@ -213,6 +213,20 @@ impl Snapshot {
 
 use std::fmt::Write as _;
 
+/// Whether longitude `x` can lie within `rad` nautical miles of
+/// (`lat`, `lon`): the widest a circle reaches east or west on the
+/// sphere `dist_m` uses, with a margin, so nothing in the circle is
+/// left out before its distance is measured.
+fn lon_near(lat: f64, lon: f64, rad: f64, x: f64) -> bool {
+    let d = rad * 1852.0 / 6_371_000.0;
+    let w = d.sin() / lat.to_radians().cos();
+    if !(w < 0.999) || d >= std::f64::consts::FRAC_PI_2 {
+        return true;
+    }
+    let half = w.asin().to_degrees() * 1.01 + 0.01;
+    ((x - lon + 540.0).rem_euclid(360.0) - 180.0).abs() <= half
+}
+
 fn row_filters(q: &Query, r: &Row) -> bool {
     if q.with_pos && !r.shown {
         return false;
@@ -296,7 +310,7 @@ pub fn query(snap: &Snapshot, ctx: &Ctx, qs: &str) -> Result<(Vec<u8>, &'static 
                 ok = match base {
                     Base::All => true,
                     Base::Circle(lat, lon, rad, _) => {
-                        r.shown && (r.lat - lat).abs() * 60.0 <= *rad && {
+                        r.shown && (r.lat - lat).abs() * 60.0 <= *rad && lon_near(*lat, *lon, *rad, r.lon) && {
                             let d = dist_m(*lat, *lon, r.lat, r.lon) / 1852.0;
                             extra = Some((d, bearing(*lat, *lon, r.lat, r.lon)));
                             d <= *rad
@@ -378,6 +392,19 @@ pub fn query(snap: &Snapshot, ctx: &Ctx, qs: &str) -> Result<(Vec<u8>, &'static 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lon_near_keeps_every_point_in_the_circle() {
+        let mut seed = 7u64;
+        let mut rnd = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 11) as f64 / (1u64 << 53) as f64 };
+        for _ in 0..200_000 {
+            let (lat, lon, rad) = (rnd() * 178.0 - 89.0, rnd() * 360.0 - 180.0, rnd() * 3000.0);
+            let (y, x) = (rnd() * 180.0 - 90.0, rnd() * 360.0 - 180.0);
+            if crate::track::dist_m(lat, lon, y, x) / 1852.0 <= rad {
+                assert!(super::lon_near(lat, lon, rad, x), "{lat} {lon} {rad} {y} {x}");
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
