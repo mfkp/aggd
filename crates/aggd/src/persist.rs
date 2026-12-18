@@ -442,8 +442,14 @@ pub fn write_history_all(ctx: &Ctx, dir: &str, threads: usize) -> usize {
 /// The file before these (`state.zst`, magic `aggdst01`, up to 0.1.2) was
 /// every point unpacked to 36 bytes and the whole compressed again, and
 /// it left out the details.
-const MAGIC: &[u8; 8] = b"aggdst02";
-const MAGIC_ADD: &[u8; 8] = b"aggdsa02";
+/// 03: the same layout as 02, with each point's hundredths of a second in
+/// the top four bits of its address type. A build that reads 02 only
+/// would take those bits for part of the type, so it is kept from 03
+/// files (it starts without them); 02 files are read as they were.
+const MAGIC: &[u8; 8] = b"aggdst03";
+const MAGIC_ADD: &[u8; 8] = b"aggdsa03";
+const MAGIC_02: &[u8; 8] = b"aggdst02";
+const MAGIC_ADD_02: &[u8; 8] = b"aggdsa02";
 const FILE: &str = "state.bin";
 const FILE_ADD: &str = "state.add";
 const MAGIC_V1: &[u8; 8] = b"aggdst01";
@@ -490,7 +496,7 @@ fn head(magic: &[u8; 8], id: u64) -> [u8; HEAD] {
 fn whole_id(dir: &str) -> Option<u64> {
     let mut h = [0u8; HEAD];
     std::fs::File::open(format!("{dir}/{FILE}")).ok()?.read_exact(&mut h).ok()?;
-    (h[..10] == head(MAGIC, 0)[..10]).then(|| u64::from_le_bytes(h[10..].try_into().unwrap()))
+    (h[..10] == head(MAGIC, 0)[..10] || h[..10] == head(MAGIC_02, 0)[..10]).then(|| u64::from_le_bytes(h[10..].try_into().unwrap()))
 }
 
 /// Write a state file under its temporary name, whole and (with `sync`)
@@ -672,7 +678,8 @@ fn read_file(file: std::fs::File, magic: &[u8; 8], mut each: impl FnMut(u32, tra
     let mut f = std::io::BufReader::with_capacity(1 << 20, file);
     let mut h = [0u8; HEAD];
     f.read_exact(&mut h).map_err(|_| bad())?;
-    if h[..10] != head(magic, 0)[..10] {
+    let older = if magic == MAGIC { MAGIC_02 } else if magic == MAGIC_ADD { MAGIC_ADD_02 } else { magic };
+    if h[..10] != head(magic, 0)[..10] && h[..10] != head(older, 0)[..10] {
         return Err(bad());
     }
     let id = u64::from_le_bytes(h[10..].try_into().unwrap());
