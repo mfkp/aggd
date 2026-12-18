@@ -176,23 +176,47 @@ fn beast_encode(out: &mut Vec<u8>, f: &Frame<'_>) {
     push_escaped(out, f.bytes);
 }
 
-/// Message class for rate limiting on the reduced stream, and how often
-/// that class may pass, in units of the reduce interval.
-fn reduce_kind(m: &Msg) -> (usize, u64) {
-    match m.df {
-        17 | 18 => match m.tc {
-            1..=4 => (2, 8),
-            5..=18 | 20..=22 => (m.cpr.map_or(0, |c| c.odd as usize), 1),
-            19 => (3, 1),
-            28 => (4, 4),
-            29 => (5, 4),
-            31 => (6, 8),
-            _ => (7, 8),
+/// Whether readsb's reduced stream passes this frame on, and then the
+/// same for --net-sbs-reduce (one line per frame passed). Found on a replay
+/// of an hour of bhs1's real input into readsb (pinned image, 0.5 s
+/// interval) by matching each output frame to its input frame (same 12 MHz
+/// time and bytes) and asking, class by class, what decided it:
+/// - positions, airborne and surface: one whose content differs from the
+///   last passed passes at once; the same again (another receiver's copy)
+///   after half an interval;
+/// - velocity, type code 0, DF0, DF4, DF20: one an interval after the last;
+/// - identification, target state (29), operational status (31) and DF11
+///   all-call replies: four intervals; new content does not hurry them;
+/// - DF21: new content at once, the same after an interval;
+/// - everything else (DF5, type code 28 and the rarer ones, DF16): all.
+/// A copy heard through a second receiver is judged like any frame:
+/// readsb passed on about a third of those (aggd had dropped them all).
+fn reduce_pass(a: &mut Aircraft, frame: &[u8], key: u64, now: Ms, interval: Ms) -> bool {
+    let df = frame[0] >> 3;
+    let (kind, wait, on_new) = match df {
+        17 | 18 if frame.len() == 14 => match frame[4] >> 3 {
+            9..=18 | 20..=22 => (0, interval / 2, true),
+            5..=8 => (1, interval / 2, true),
+            1..=4 => (2, interval * 4, false),
+            19 => (3, interval, false),
+            0 => (4, interval, false),
+            29 => (5, interval * 4, false),
+            31 => (6, interval * 4, false),
+            _ => return true,
         },
-        11 => (8, 4),
-        4 | 20 => (9, 2),
-        5 | 21 => (10, 4),
-        _ => (11, 4),
+        11 => (7, interval * 4, false),
+        0 => (8, interval, false),
+        4 => (9, interval, false),
+        20 => (10, interval, false),
+        21 => (11, interval, true),
+        _ => return true,
+    };
+    if (on_new && a.reduce_key[kind] != key) || now.saturating_sub(a.reduce_last[kind]) >= wait {
+        a.reduce_last[kind] = now;
+        a.reduce_key[kind] = key;
+        true
+    } else {
+        false
     }
 }
 
@@ -470,6 +494,16 @@ fn handle_frame(ctx: &Ctx, link: &mut Link<'_>, rid: u64, f: &Frame<'_>, now: Ms
                 }
                 beast_encode(&mut out.full, f);
             }
+            let want_sbs_r = ctx.cfg.sbs_reduce && ctx.hub.sbs.receiver_count() > 0;
+            let (want_r, want_rp) = (ctx.hub.reduced.receiver_count() > 0, ctx.hub.reduced_plus.receiver_count() > 0);
+            if (want_r || want_rp || want_sbs_r) && reduce_pass(a, frame, key, now, ctx.cfg.reduce_interval_ms) {
+                reduced_out(ctx, out, rid, f, want_r, want_rp);
+                if want_sbs_r {
+                    if let Some(m) = modes::decode_with(frame, |x| x == addr, &hints) {
+                        sbs_line(&mut out.sbs, a, &m, if position { Pos::Duplicate } else { Pos::None }, now);
+                    }
+                }
+            }
             // The plain BaseStation stream has a line for every copy
             // heard, as readsb's has (31,500 lines a second where the
             // reduced stream had 4,600, forty receivers on 1,400
@@ -581,38 +615,28 @@ fn handle_frame(ctx: &Ctx, link: &mut Link<'_>, rid: u64, f: &Frame<'_>, now: Ms
     }
     let want_r = ctx.hub.reduced.receiver_count() > 0;
     let want_rp = ctx.hub.reduced_plus.receiver_count() > 0;
-    if want_r || want_rp {
-        let (kind, mult) = reduce_kind(&m);
-        if now.saturating_sub(a.reduce_last[kind]) >= ctx.cfg.reduce_interval_ms * mult {
-            a.reduce_last[kind] = now;
-            if want_r {
-                if ctx.cfg.forward_receiver_id {
-                    name_receiver(&mut out.reduced, &mut out.reduced_rid, rid);
-                }
-                beast_encode(&mut out.reduced, f);
-            }
-            if want_rp {
-                out.reduced_plus.extend_from_slice(&[0x1a, 0xE3]);
-                push_escaped(&mut out.reduced_plus, &rid.to_be_bytes());
-                beast_encode(&mut out.reduced_plus, f);
-            }
-        }
+    let want_sbs = ctx.hub.sbs.receiver_count() > 0;
+    let passed = (want_r || want_rp || (want_sbs && ctx.cfg.sbs_reduce)) && reduce_pass(a, frame, key, now, ctx.cfg.reduce_interval_ms);
+    if passed {
+        reduced_out(ctx, out, rid, f, want_r, want_rp);
     }
-    if ctx.hub.sbs.receiver_count() > 0 {
-        // (an altitude reply from an aircraft whose own ADS-B altitude is
-        // current says nothing new: readsb's reduced stream had none)
-        let redundant = matches!(m.df, 4 | 20) && a.adsb_pos != 0 && now.saturating_sub(a.adsb_pos) < track::STALE;
-        let pass = !ctx.cfg.sbs_reduce || !redundant && {
-            let (kind, mult) = reduce_kind(&m);
-            let due = now.saturating_sub(a.sbs_last[kind]) >= ctx.cfg.reduce_interval_ms * mult;
-            if due {
-                a.sbs_last[kind] = now;
-            }
-            due
-        };
-        if pass {
-            sbs_line(&mut out.sbs, a, &m, r.pos, now);
+    if want_sbs && (!ctx.cfg.sbs_reduce || passed) {
+        sbs_line(&mut out.sbs, a, &m, r.pos, now);
+    }
+}
+
+/// A frame onto the reduced Beast outputs (receiver ID before it).
+fn reduced_out(ctx: &Ctx, out: &mut Out, rid: u64, f: &Frame<'_>, want_r: bool, want_rp: bool) {
+    if want_r {
+        if ctx.cfg.forward_receiver_id {
+            name_receiver(&mut out.reduced, &mut out.reduced_rid, rid);
         }
+        beast_encode(&mut out.reduced, f);
+    }
+    if want_rp {
+        out.reduced_plus.extend_from_slice(&[0x1a, 0xE3]);
+        push_escaped(&mut out.reduced_plus, &rid.to_be_bytes());
+        beast_encode(&mut out.reduced_plus, f);
     }
 }
 
