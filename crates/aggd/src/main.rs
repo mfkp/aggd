@@ -76,6 +76,11 @@ struct Cli {
     /// Send MLAT positions on the BaseStation outputs too
     #[arg(long)]
     forward_mlat_sbs: bool,
+    /// With --forward-mlat, put the MLAT results on the reduced Beast
+    /// outputs too (aggd only; readsb's reduced stream carries none of
+    /// its own, only MLAT-stamped frames that came in)
+    #[arg(long)]
+    forward_mlat_reduced: bool,
     /// Rate-limit the BaseStation outputs per aircraft like the reduced Beast output
     #[arg(long)]
     net_sbs_reduce: bool,
@@ -267,6 +272,7 @@ pub struct Config {
     pub receiver_count: bool,
     pub forward_mlat: bool,
     pub forward_mlat_sbs: bool,
+    pub forward_mlat_reduced: bool,
     pub sbs_reduce: bool,
     pub web_root: Option<String>,
     pub history_dir: Option<String>,
@@ -564,6 +570,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         receiver_count: cli.json_receiver_count,
         forward_mlat: cli.forward_mlat,
         forward_mlat_sbs: cli.forward_mlat_sbs,
+        forward_mlat_reduced: cli.forward_mlat_reduced,
         sbs_reduce: cli.net_sbs_reduce,
         web_root: cli.web_root.clone().map(|d| d.trim_end_matches('/').to_string()),
         history_dir: cli.write_globe_history.clone().map(|d| d.trim_end_matches('/').to_string()),
