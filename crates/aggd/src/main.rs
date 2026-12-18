@@ -282,7 +282,12 @@ const C_BAD: usize = 3;
 const C_SBS: usize = 4;
 const C_BYTES_OUT: usize = 5;
 const C_TYPE0: usize = 6;
-const COUNTERS: usize = C_TYPE0 + 14;
+/// positions that repeat one already heard from another receiver, by
+/// type: readsb counts them in position_count_* and cpr.* as well
+const C_DUP0: usize = C_TYPE0 + 14;
+const C_CPR_AIRBORNE: usize = C_DUP0 + 14;
+const C_CPR_SURFACE: usize = C_CPR_AIRBORNE + 1;
+const COUNTERS: usize = C_CPR_SURFACE + 1;
 
 #[derive(Clone, Copy)]
 struct Sample {
@@ -302,6 +307,11 @@ pub struct Stats {
     pub out_skipped: AtomicU64,
     pub sbs: AtomicU64,
     pub pos_by_type: [AtomicU64; 14],
+    /// positions repeating one already heard, by type (stats.json only)
+    pub dup_by_type: [AtomicU64; 14],
+    /// CPR positions decoded, new or repeated: airborne and surface
+    pub cpr_airborne: AtomicU64,
+    pub cpr_surface: AtomicU64,
     pub max_dist: AtomicU64,
     samples: Mutex<VecDeque<Sample>>,
 }
@@ -393,6 +403,11 @@ impl Ctx {
         for (i, a) in self.stats.pos_by_type.iter().enumerate() {
             c[C_TYPE0 + i] = g(a);
         }
+        for (i, a) in self.stats.dup_by_type.iter().enumerate() {
+            c[C_DUP0 + i] = g(a);
+        }
+        c[C_CPR_AIRBORNE] = g(&self.stats.cpr_airborne);
+        c[C_CPR_SURFACE] = g(&self.stats.cpr_surface);
         let max_dist = if take_max { self.stats.max_dist.swap(0, Ordering::Relaxed) } else { g(&self.stats.max_dist) };
         Sample { t: now, c, max_dist }
     }
@@ -465,38 +480,45 @@ impl Ctx {
 
     pub fn stats_json(&self, now: Ms) -> String {
         const NAMES: [&str; 14] = ["adsb_icao", "adsb_icao_nt", "adsr_icao", "tisb_icao", "adsc", "mlat", "other", "mode_s", "adsb_other", "adsr_other", "tisb_trackfile", "tisb_other", "mode_ac", "unknown"];
-        let cur = self.sample(now, false);
         let samples = self.stats.samples.lock();
+        // As readsb's, every window ends at the latest ten-second sample and
+        // is as long as it says (60 s for last1min), and "now" is that
+        // sample: the file changes every ten seconds. (Ending at the
+        // current moment and starting at the oldest sample inside the
+        // window, last1min spanned 50 to 60 s and read up to a sixth low
+        // as a per-minute rate.) Before the first sample, now.
+        let cur = samples.back().copied().unwrap_or_else(|| self.sample(now, false));
         let zero = Sample { t: self.started, c: [0; COUNTERS], max_dist: 0 };
         let window = |name: &str, span: Ms| {
-            // the oldest sample inside the window, or the start of time
-            let base = match samples.front() {
-                // history shorter than the window: it starts at the start
-                Some(first) if span != Ms::MAX && now.saturating_sub(first.t) > span => {
-                    samples.iter().find(|s| now.saturating_sub(s.t) <= span).copied().unwrap_or(zero)
-                }
-                _ => zero,
+            // the sample `span` before the latest (a tick late or early is
+            // the same sample), or the start of time for a shorter history
+            let base = if span == Ms::MAX {
+                zero
+            } else {
+                samples.iter().rev().find(|s| cur.t.saturating_sub(s.t) + 2000 >= span).copied().unwrap_or(zero)
             };
             let d = |i: usize| cur.c[i] - base.c[i];
-            let far = samples.iter().filter(|s| s.t > base.t).map(|s| s.max_dist).max().unwrap_or(0).max(cur.max_dist);
-            let by: Vec<String> = NAMES.iter().enumerate().map(|(i, n)| format!("\"{n}\": {}", d(C_TYPE0 + i))).collect();
+            let far = samples.iter().filter(|s| s.t > base.t && s.t <= cur.t).map(|s| s.max_dist).max().unwrap_or(0);
+            let by: Vec<String> = NAMES.iter().enumerate().map(|(i, n)| format!("\"{n}\": {}", d(C_TYPE0 + i) + d(C_DUP0 + i))).collect();
+            let all = (0..14).map(|i| d(C_TYPE0 + i) + d(C_DUP0 + i)).sum::<u64>();
+            let (air, surf) = (d(C_CPR_AIRBORNE), d(C_CPR_SURFACE));
             let modes = d(C_MESSAGES) - d(C_SBS).min(d(C_MESSAGES));
             format!(
-                "\"{name}\":{{\"start\":{:.1},\"end\":{:.1},\"messages_valid\": {m},\"position_count_total\": {p},\"position_count_by_type\": {{{}}},\"remote\":{{\"modeac\":0,\"modes\":{modes},\"basestation\": {},\"bad\":{},\"unknown_icao\":0,\"accepted\":[{modes},0],\"bytes_in\": {},\"bytes_out\": {}}},\"cpr\":{{\"surface\":0,\"airborne\":{p},\"global_ok\":{p},\"global_bad\":0,\"global_range\":0,\"global_speed\":0,\"global_skipped\":0,\"local_ok\":0,\"local_aircraft_relative\":0,\"local_receiver_relative\":0,\"local_skipped\":0,\"local_range\":0,\"local_speed\":0,\"filtered\":0}},\"altitude_suppressed\":0,\"cpu\":{{\"demod\":0,\"reader\":0,\"background\":0,\"aircraft_json\":0,\"globe_json\":0,\"binCraft\":0,\"trace_json\":0,\"heatmap_and_state\":0,\"api_workers\":0,\"api_update\":0,\"remove_stale\":0}},\"tracks\":{{\"all\":0,\"single_message\":0}},\"messages\":{m},\"max_distance\":{far}}}",
+                "\"{name}\":{{\"start\":{:.1},\"end\":{:.1},\"messages_valid\": {m},\"position_count_total\": {all},\"position_count_by_type\": {{{}}},\"remote\":{{\"modeac\":0,\"modes\":{modes},\"basestation\": {},\"bad\":{},\"unknown_icao\":0,\"accepted\":[{modes},0],\"bytes_in\": {},\"bytes_out\": {}}},\"cpr\":{{\"surface\":{surf},\"airborne\":{air},\"global_ok\":{},\"global_bad\":0,\"global_range\":0,\"global_speed\":0,\"global_skipped\":0,\"local_ok\":0,\"local_aircraft_relative\":0,\"local_receiver_relative\":0,\"local_skipped\":0,\"local_range\":0,\"local_speed\":0,\"filtered\":0}},\"altitude_suppressed\":0,\"cpu\":{{\"demod\":0,\"reader\":0,\"background\":0,\"aircraft_json\":0,\"globe_json\":0,\"binCraft\":0,\"trace_json\":0,\"heatmap_and_state\":0,\"api_workers\":0,\"api_update\":0,\"remove_stale\":0}},\"tracks\":{{\"all\":0,\"single_message\":0}},\"messages\":{m},\"max_distance\":{far}}}",
                 base.t as f64 / 1000.0,
-                now as f64 / 1000.0,
+                cur.t as f64 / 1000.0,
                 by.join(","),
                 d(C_SBS),
                 d(C_BAD),
                 d(C_BYTES_IN),
                 d(C_BYTES_OUT),
+                air + surf,
                 m = d(C_MESSAGES),
-                p = d(C_POSITIONS),
             )
         };
         format!(
             "{{ \"now\" : {:.1},\n{},\n{},\n{},\n{},\n{}\n}}\n",
-            now as f64 / 1000.0,
+            cur.t as f64 / 1000.0,
             self.counts_json(now),
             window("last1min", 60_000),
             window("last5min", 300_000),

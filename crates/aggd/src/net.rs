@@ -544,6 +544,11 @@ fn handle_frame(ctx: &Ctx, link: &mut Link<'_>, rid: u64, f: &Frame<'_>, now: Ms
     a.by_trusted = trusted;
     let r = track::apply(a, &m, f.signal, now, rid, rx_ref, key);
     a.remember(key, now, r.pos != Pos::None);
+    if r.pos != Pos::None {
+        if let Some(c) = m.cpr {
+            if c.surface { &ctx.stats.cpr_surface } else { &ctx.stats.cpr_airborne }.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     match r.pos {
         Pos::New => {
             client.positions.fetch_add(1, Ordering::Relaxed);
@@ -562,6 +567,7 @@ fn handle_frame(ctx: &Ctx, link: &mut Link<'_>, rid: u64, f: &Frame<'_>, now: Ms
         }
         Pos::Duplicate => {
             client.positions.fetch_add(1, Ordering::Relaxed);
+            ctx.stats.dup_by_type[(a.addr_type as usize).min(13)].fetch_add(1, Ordering::Relaxed);
             if m.source == Source::Adsb && !a.pos_surface {
                 note_position(ext, rid, r.lat, r.lon, trusted);
             }
