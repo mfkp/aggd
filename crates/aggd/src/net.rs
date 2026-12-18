@@ -901,28 +901,18 @@ pub async fn sbs_ingest(ctx: Arc<Ctx>, s: TcpStream, proto: Proto, local: bool) 
             if track::apply_external(a, &e, now, wall) == Pos::New {
                 ctx.stats.positions.fetch_add(1, Ordering::Relaxed);
                 ctx.stats.pos_by_type[(a.addr_type as usize).min(13)].fetch_add(1, Ordering::Relaxed);
-                let want_rp = ctx.hub.reduced_plus.receiver_count() > 0;
-                if proto == Proto::SbsInMlat && ctx.cfg.forward_mlat && (ctx.hub.full.receiver_count() > 0 || ctx.hub.reduced.receiver_count() > 0 || want_rp) {
-                    // the result as extended squitters, stamped as MLAT
+                // The result as extended squitters stamped as MLAT, on the
+                // full Beast output only: readsb's reduced stream (the
+                // replay of bhs1's input, --forward-mlat) carried no frame
+                // with this stamp, only the MLAT frames that came in.
+                if proto == Proto::SbsInMlat && ctx.cfg.forward_mlat && ctx.hub.full.receiver_count() > 0 {
                     let frames = modes::encode::synthetic_position(addr & 0xFF_FFFF, a.pos.v.0, a.pos.v.1, e.alt_baro, e.gs.zip(e.track), e.baro_rate);
-                    let mut bytes = Vec::with_capacity(72);
-                    for f in &frames {
-                        beast_encode(&mut bytes, &Frame { kind: 0x33, ts: &MLAT_MAGIC, signal: 0, bytes: f });
-                    }
                     if ctx.cfg.forward_receiver_id {
                         // from no receiver: the solver's
                         name_receiver(&mut out.full, &mut out.full_rid, 0);
-                        name_receiver(&mut out.reduced, &mut out.reduced_rid, 0);
                     }
-                    out.full.extend_from_slice(&bytes);
-                    out.reduced.extend_from_slice(&bytes);
-                    if want_rp {
-                        // from no receiver: the solver's, not the last one named
-                        for f in &frames {
-                            out.reduced_plus.extend_from_slice(&[0x1a, 0xE3]);
-                            push_escaped(&mut out.reduced_plus, &0u64.to_be_bytes());
-                            beast_encode(&mut out.reduced_plus, &Frame { kind: 0x33, ts: &MLAT_MAGIC, signal: 0, bytes: f });
-                        }
+                    for f in &frames {
+                        beast_encode(&mut out.full, &Frame { kind: 0x33, ts: &MLAT_MAGIC, signal: 0, bytes: f });
                     }
                 }
                 let jaero = proto == Proto::SbsInJaero;
