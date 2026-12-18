@@ -3,7 +3,7 @@
 //! refresh interval; nothing is written to disk to be served.
 
 use crate::track::Ms;
-use crate::{api, json, now_ms, Ctx};
+use crate::{api, now_ms, Ctx};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io::Write;
@@ -184,13 +184,11 @@ fn route(ctx: &Ctx, path: &str, query: &str, enc: Enc) -> Resp {
         // page's own) and the API is at /re-api/
         "/" | "" if ctx.cfg.web_root.is_some() => static_file(ctx, "/index.html", enc).unwrap_or_else(|| text(404, "not found\n")),
         "/" | "" | "/re-api" | "/re-api/" if api::is_status(query) => text(200, ""),
-        "/" | "" | "/re-api" | "/re-api/" => match api::query(ctx, query, now) {
+        "/" | "" | "/re-api" | "/re-api/" => match api::query(&ctx.snapshot(now), ctx, query) {
             Ok((body, ctype)) => dynamic(body, ctype, enc),
             Err(e) => text(400, &format!("{e}\n")),
         },
-        "/aircraft.json" => cached("aircraft", ctx.cfg.json_every_ms, &|| {
-            json::aircraft_json(&ctx.store, &ctx.view(now), ctx.cfg.list_window_ms)
-        }),
+        "/aircraft.json" => cached("aircraft", ctx.cfg.json_every_ms, &|| ctx.snapshot(now).aircraft_json()),
         "/receiver.json" => cached("receiver", 60_000, &|| ctx.receiver_json()),
         "/clients.json" => cached("clients", 1000, &|| ctx.reg.clients_json(now)),
         "/receivers.json" => cached("receivers", 1000, &|| ctx.reg.receivers_json(now)),

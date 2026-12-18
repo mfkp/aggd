@@ -1,7 +1,7 @@
 //! readsb's JSON shapes: one aircraft object, the aircraft.json
 //! envelope, receiver.json.
 
-use crate::track::{bearing, dist_m, Aircraft, Ms, Store};
+use crate::track::{bearing, dist_m, Aircraft, Ms};
 use modes::{AddrType, Source};
 use std::fmt::Write;
 
@@ -439,33 +439,6 @@ pub fn wind(a: &Aircraft, now: Ms) -> Option<(f64, f64)> {
 /// Outside and total air temperature (°C), as last derived.
 pub fn temps(a: &Aircraft, now: Ms) -> Option<(f64, f64)> {
     a.temps.get(now).map(|t| (t.0 as f64, t.1 as f64))
-}
-
-/// aircraft.json: every aircraft heard in the last `window`.
-pub fn aircraft_json(store: &Store, v: &View<'_>, window: Ms) -> String {
-    let mut o = String::with_capacity(1 << 20);
-    let _ = write!(
-        o,
-        "{{ \"now\" : {:.3},\n  \"messages\" : {},\n  \"aircraft\" : [\n",
-        v.now as f64 / 1000.0,
-        store.messages()
-    );
-    let mut first = true;
-    for s in store.shards() {
-        let s = s.lock();
-        for a in s.map.values() {
-            if !listed(a, v.now, window) {
-                continue;
-            }
-            if !first {
-                o.push_str(",\n");
-            }
-            first = false;
-            aircraft(&mut o, a, v, None);
-        }
-    }
-    o.push_str("\n  ]\n}\n");
-    o
 }
 
 /// Whether an aircraft belongs in the live outputs.

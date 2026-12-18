@@ -114,24 +114,135 @@ fn callsign(a: &Aircraft, now: Ms) -> Option<String> {
     a.callsign.get(now).map(|c| String::from_utf8_lossy(&c).trim_end().to_string())
 }
 
-fn filters(q: &Query, a: &Aircraft, now: Ms) -> bool {
-    if q.with_pos && !a.pos_shown(now) {
-        return false;
-    }
-    if let Some(s) = q.squawk {
-        if a.squawk.get(now) != Some(s) {
-            return false;
+/// `?status`: readsb answers it with an empty 200 (a 503 only while it
+/// shuts down), for load balancers and health checks.
+pub fn is_status(qs: &str) -> bool {
+    qs.split('&').any(|p| p == "status" || p.starts_with("status="))
+}
+
+/// One aircraft as the API sees it this second.
+struct Row {
+    addr: u32,
+    lat: f64,
+    lon: f64,
+    /// its position is shown (box, circle, with_pos)
+    shown: bool,
+    callsign: Option<String>,
+    squawk: Option<u16>,
+    db: Option<std::sync::Arc<crate::db::Entry>>,
+    /// barometric altitude, 0 on the ground
+    alt: Option<i32>,
+    /// its object in `Snapshot::json`, closing brace included
+    json: std::ops::Range<u32>,
+}
+
+/// Every listed aircraft rendered once, as readsb's API answers from a
+/// copy it takes each second: a query filters the rows and copies bytes,
+/// holding no lock on the table (answering from the table itself, `?all`
+/// took 39 ms where readsb took 0.9, a box 1.7 ms against 0.03). The
+/// same pass makes aircraft.json, which is these objects in this order.
+pub struct Snapshot {
+    pub now: Ms,
+    pub messages: u64,
+    rows: Vec<Row>,
+    json: Vec<u8>,
+    /// the binCraft record of each row, in row order
+    bin: Vec<u8>,
+    /// rows with a position shown, by latitude: a box or a circle looks at
+    /// its band of latitude only (readsb answers a box in 0.01-0.2 ms)
+    by_lat: Vec<(f64, u32)>,
+}
+
+impl Snapshot {
+    pub fn take(ctx: &Ctx, now: Ms) -> Snapshot {
+        let view: View = ctx.view(now);
+        let window = ctx.cfg.list_window_ms;
+        let mut snap = Snapshot { now, messages: ctx.store.messages(), rows: Vec::with_capacity(16_384), json: Vec::with_capacity(8 << 20), bin: Vec::with_capacity(2 << 20), by_lat: Vec::new() };
+        let mut s = String::with_capacity(1024);
+        for shard in ctx.store.shards() {
+            let mut shard = shard.lock();
+            for a in shard.map.values_mut() {
+                if !json::listed(a, now, window) {
+                    continue;
+                }
+                s.clear();
+                json::aircraft(&mut s, a, &view, None);
+                let at = snap.json.len() as u32;
+                snap.json.extend_from_slice(s.as_bytes());
+                crate::bincraft::record(a, now, &mut snap.bin);
+                let shown = a.pos_shown(now);
+                snap.rows.push(Row {
+                    addr: a.addr,
+                    lat: a.pos.v.0,
+                    lon: a.pos.v.1,
+                    shown,
+                    callsign: callsign(a, now),
+                    squawk: a.squawk.get(now),
+                    db: a.db.clone(),
+                    alt: if a.on_ground(now) { Some(0) } else { a.alt_baro.get(now) },
+                    json: at..snap.json.len() as u32,
+                });
+            }
         }
+        snap.by_lat = snap.rows.iter().enumerate().filter(|(_, r)| r.shown).map(|(i, r)| (r.lat, i as u32)).collect();
+        snap.by_lat.sort_by(|a, b| a.0.total_cmp(&b.0));
+        snap
     }
-    if q.db_flags != 0 && a.db.as_ref().map_or(true, |d| d.flags & q.db_flags == 0) {
+
+    /// Rows whose shown position lies between latitudes `s` and `n`.
+    fn band(&self, s: f64, n: f64) -> impl Iterator<Item = usize> + '_ {
+        let lo = self.by_lat.partition_point(|x| x.0 < s);
+        let hi = self.by_lat.partition_point(|x| x.0 <= n);
+        self.by_lat[lo..hi.max(lo)].iter().map(|x| x.1 as usize)
+    }
+
+    /// aircraft.json.
+    pub fn aircraft_json(&self) -> String {
+        let mut o = String::with_capacity(self.json.len() + self.rows.len() * 2 + 128);
+        let _ = write!(o, "{{ \"now\" : {:.3},\n  \"messages\" : {},\n  \"aircraft\" : [\n", self.now as f64 / 1000.0, self.messages);
+        for (i, r) in self.rows.iter().enumerate() {
+            if i > 0 {
+                o.push_str(",\n");
+            }
+            o.push_str(std::str::from_utf8(&self.json[r.json.start as usize..r.json.end as usize]).unwrap_or("{}"));
+        }
+        o.push_str("\n  ]\n}\n");
+        o
+    }
+}
+
+use std::fmt::Write as _;
+
+/// Whether longitude `x` can lie within `rad` nautical miles of
+/// (`lat`, `lon`): the widest a circle reaches east or west on the
+/// sphere `dist_m` uses, with a margin, so nothing in the circle is
+/// left out before its distance is measured.
+fn lon_near(lat: f64, lon: f64, rad: f64, x: f64) -> bool {
+    let d = rad * 1852.0 / 6_371_000.0;
+    let w = d.sin() / lat.to_radians().cos();
+    if !(w < 0.999) || d >= std::f64::consts::FRAC_PI_2 {
+        return true;
+    }
+    let half = w.asin().to_degrees() * 1.01 + 0.01;
+    ((x - lon + 540.0).rem_euclid(360.0) - 180.0).abs() <= half
+}
+
+fn row_filters(q: &Query, r: &Row) -> bool {
+    if q.with_pos && !r.shown {
         return false;
     }
-    if !q.types.is_empty() && a.db.as_ref().map_or(true, |d| !q.types.iter().any(|t| *t == d.typ)) {
+    if q.squawk.is_some() && r.squawk != q.squawk {
+        return false;
+    }
+    if q.db_flags != 0 && r.db.as_ref().map_or(true, |d| d.flags & q.db_flags == 0) {
+        return false;
+    }
+    if !q.types.is_empty() && r.db.as_ref().map_or(true, |d| !q.types.iter().any(|t| *t == d.typ)) {
         return false;
     }
     if q.callsign_exact.is_some() || q.callsign_prefix.is_some() {
-        let Some(cs) = callsign(a, now) else { return false };
-        if q.callsign_exact.as_ref().map_or(false, |e| *e != cs) {
+        let Some(cs) = &r.callsign else { return false };
+        if q.callsign_exact.as_ref().map_or(false, |e| e != cs) {
             return false;
         }
         if q.callsign_prefix.as_ref().map_or(false, |p| !cs.starts_with(p.as_str())) {
@@ -139,8 +250,7 @@ fn filters(q: &Query, a: &Aircraft, now: Ms) -> bool {
         }
     }
     if q.above.is_some() || q.below.is_some() {
-        let alt = if a.on_ground(now) { Some(0) } else { a.alt_baro.get(now) };
-        let Some(alt) = alt else { return false };
+        let Some(alt) = r.alt else { return false };
         if q.above.map_or(false, |x| alt <= x) || q.below.map_or(false, |x| alt >= x) {
             return false;
         }
@@ -148,33 +258,13 @@ fn filters(q: &Query, a: &Aircraft, now: Ms) -> bool {
     true
 }
 
-/// `?status`: readsb answers it with an empty 200 (a 503 only while it
-/// shuts down), for load balancers and health checks.
-pub fn is_status(qs: &str) -> bool {
-    qs.split('&').any(|p| p == "status" || p.starts_with("status="))
-}
-
-/// Answer a query string. Err is a message for a 400 response.
-pub fn query(ctx: &Ctx, qs: &str, now: Ms) -> Result<(Vec<u8>, &'static str), String> {
+/// Answer a query string from `snap`. Err is a message for a 400 response.
+pub fn query(snap: &Snapshot, ctx: &Ctx, qs: &str) -> Result<(Vec<u8>, &'static str), String> {
     let started = std::time::Instant::now();
     let q = parse(qs)?;
-    let view: View = ctx.view(now);
-    let window = ctx.cfg.list_window_ms;
-    let mut items: Vec<(f64, Vec<u8>)> = Vec::new();
-    let mut with_pos = 0u32;
-    let mut emit = |a: &mut Aircraft, extra: Option<(f64, f64)>| {
-        let dist = extra.map_or(0.0, |e| e.0);
-        if q.bin {
-            let mut rec = Vec::with_capacity(crate::bincraft::STRIDE);
-            with_pos += a.pos_shown(now) as u32;
-            crate::bincraft::record(a, now, &mut rec);
-            items.push((dist, rec));
-        } else {
-            let mut s = String::with_capacity(700);
-            json::aircraft(&mut s, a, &view, extra);
-            items.push((dist, s.into_bytes()));
-        }
-    };
+    let now = snap.now;
+    // the rows selected, and for a circle the distance and bearing
+    let mut items: Vec<(usize, f64, Option<(f64, f64)>)> = Vec::new();
     let only_hex = q.bases.iter().all(|b| matches!(b, Base::Hex(_)));
     if only_hex {
         let mut seen: Vec<u32> = Vec::new();
@@ -185,69 +275,87 @@ pub fn query(ctx: &Ctx, qs: &str, now: Ms) -> Result<(Vec<u8>, &'static str), St
                     continue;
                 }
                 seen.push(*h);
-                let mut s = ctx.store.shard(*h).lock();
-                if let Some(a) = s.map.get_mut(h) {
-                    if json::listed(a, now, window) && filters(&q, a, now) {
-                        emit(a, None);
+                if let Some(i) = snap.rows.iter().position(|r| r.addr == *h) {
+                    if row_filters(&q, &snap.rows[i]) {
+                        items.push((i, 0.0, None));
                     }
                 }
             }
         }
     } else {
-        for s in ctx.store.shards() {
-            let mut s = s.lock();
-            for a in s.map.values_mut() {
-                if !json::listed(a, now, window) {
-                    continue;
+        // only boxes and circles: their bands of latitude, each row once
+        let geo = q.bases.iter().all(|b| matches!(b, Base::Box(..) | Base::Circle(..)));
+        let candidates: Vec<usize> = if geo {
+            let mut v: Vec<usize> = Vec::new();
+            for b in &q.bases {
+                match b {
+                    Base::Box(s, n, _, _) => v.extend(snap.band(*s, *n)),
+                    Base::Circle(lat, _, rad, _) => v.extend(snap.band(lat - rad / 60.0, lat + rad / 60.0)),
+                    _ => {}
                 }
-                let mut extra = None;
-                let mut ok = false;
-                for base in &q.bases {
-                    ok = match base {
-                        Base::All => true,
-                        Base::Circle(lat, lon, r, _) => {
-                            a.pos_shown(now) && {
-                                let (alat, alon) = a.pos.v;
-                                // cheap latitude test before the trigonometry
-                                (alat - lat).abs() * 60.0 <= *r && {
-                                    let d = dist_m(*lat, *lon, alat, alon) / 1852.0;
-                                    extra = Some((d, bearing(*lat, *lon, alat, alon)));
-                                    d <= *r
-                                }
-                            }
+            }
+            if q.bases.len() > 1 {
+                v.sort_unstable();
+                v.dedup();
+            }
+            v
+        } else {
+            (0..snap.rows.len()).collect()
+        };
+        for i in candidates {
+            let r = &snap.rows[i];
+            let mut extra = None;
+            let mut ok = false;
+            for base in &q.bases {
+                ok = match base {
+                    Base::All => true,
+                    Base::Circle(lat, lon, rad, _) => {
+                        r.shown && (r.lat - lat).abs() * 60.0 <= *rad && lon_near(*lat, *lon, *rad, r.lon) && {
+                            let d = dist_m(*lat, *lon, r.lat, r.lon) / 1852.0;
+                            extra = Some((d, bearing(*lat, *lon, r.lat, r.lon)));
+                            d <= *rad
                         }
-                        Base::Box(s, n, w, e) => {
-                            a.pos_shown(now) && {
-                                let (alat, alon) = a.pos.v;
-                                alat >= *s && alat <= *n && if w <= e { alon >= *w && alon <= *e } else { alon >= *w || alon <= *e }
-                            }
-                        }
-                        Base::Hex(l) => l.contains(&a.addr),
-                        Base::Callsign(l) => callsign(a, now).map_or(false, |c| l.iter().any(|x| *x == c)),
-                        Base::Reg(l) => a.db.as_ref().map_or(false, |d| l.iter().any(|x| *x == d.reg)),
-                        Base::Type(l) => a.db.as_ref().map_or(false, |d| l.iter().any(|x| *x == d.typ)),
-                    };
-                    if ok {
-                        break;
                     }
+                    Base::Box(s, n, w, e) => r.shown && r.lat >= *s && r.lat <= *n && if w <= e { r.lon >= *w && r.lon <= *e } else { r.lon >= *w || r.lon <= *e },
+                    Base::Hex(l) => l.contains(&r.addr),
+                    Base::Callsign(l) => r.callsign.as_ref().map_or(false, |c| l.iter().any(|x| x == c)),
+                    Base::Reg(l) => r.db.as_ref().map_or(false, |d| l.iter().any(|x| *x == d.reg)),
+                    Base::Type(l) => r.db.as_ref().map_or(false, |d| l.iter().any(|x| *x == d.typ)),
+                };
+                if ok {
+                    break;
                 }
-                if ok && filters(&q, a, now) {
-                    emit(a, extra);
-                }
+            }
+            if ok && row_filters(&q, r) {
+                items.push((i, extra.map_or(0.0, |e| e.0), extra));
             }
         }
     }
     if let [Base::Circle(_, _, _, closest)] = q.bases[..] {
-        items.sort_by(|a, b| a.0.total_cmp(&b.0));
+        items.sort_by(|a, b| a.1.total_cmp(&b.1));
         if closest {
             items.truncate(1);
         }
     }
+    let object = |o: &mut Vec<u8>, i: usize, extra: Option<(f64, f64)>| {
+        let r = &snap.rows[i];
+        let body = &snap.json[r.json.start as usize..r.json.end as usize];
+        match extra {
+            // the distance and bearing last, as json::aircraft puts them
+            Some((dst, dir)) => {
+                o.extend_from_slice(&body[..body.len() - 1]);
+                let _ = write!(o, ",\"dst\":{dst:.3},\"dir\":{dir:.1}}}");
+            }
+            None => o.extend_from_slice(body),
+        }
+    };
     if q.bin {
-        let mut o = Vec::with_capacity(items.len() * crate::bincraft::STRIDE + crate::bincraft::STRIDE);
-        crate::bincraft::header(ctx, now, crate::bincraft::WHOLE, with_pos, ctx.store.messages(), &mut o);
-        for it in &items {
-            o.extend_from_slice(&it.1);
+        let stride = crate::bincraft::STRIDE;
+        let with_pos = items.iter().filter(|it| snap.rows[it.0].shown).count() as u32;
+        let mut o = Vec::with_capacity((items.len() + 1) * stride);
+        crate::bincraft::header(ctx, now, crate::bincraft::WHOLE, with_pos, snap.messages, &mut o);
+        for &(i, _, _) in &items {
+            o.extend_from_slice(&snap.bin[i * stride..(i + 1) * stride]);
         }
         return Ok(if q.zstd {
             (zstd::bulk::compress(&o, 1).unwrap_or_default(), "application/zstd")
@@ -255,23 +363,23 @@ pub fn query(ctx: &Ctx, qs: &str, now: Ms) -> Result<(Vec<u8>, &'static str), St
             (o, "application/octet-stream")
         });
     }
-    let mut o: Vec<u8> = Vec::with_capacity(items.iter().map(|i| i.1.len() + 2).sum::<usize>() + 128);
+    let mut o: Vec<u8> = Vec::with_capacity(items.iter().map(|it| (snap.rows[it.0].json.len()) + 40).sum::<usize>() + 128);
     let ptime = started.elapsed().as_secs_f64() * 1000.0;
     use std::io::Write as _;
     if q.jv2 {
         o.extend_from_slice(b"{\"ac\":[");
-        for (i, it) in items.iter().enumerate() {
-            if i > 0 {
+        for (n, &(i, _, extra)) in items.iter().enumerate() {
+            if n > 0 {
                 o.push(b',');
             }
-            o.extend_from_slice(&it.1);
+            object(&mut o, i, extra);
         }
         let _ = write!(o, "],\"msg\":\"No error\",\"now\":{now},\"total\":{},\"ctime\":{now},\"ptime\":{:.0}}}\n", items.len(), ptime);
     } else {
         let _ = write!(o, "{{\"now\": {:.3}\n,\"aircraft\":[", now as f64 / 1000.0);
-        for (i, it) in items.iter().enumerate() {
-            o.extend_from_slice(if i > 0 { b",\n" } else { b"\n" });
-            o.extend_from_slice(&it.1);
+        for (n, &(i, _, extra)) in items.iter().enumerate() {
+            o.extend_from_slice(if n > 0 { b",\n" } else { b"\n" });
+            object(&mut o, i, extra);
         }
         let _ = write!(o, "\n]\n,\"resultCount\": {}\n,\"ptime\": {:.3}\n}}\n", items.len(), ptime);
     }
@@ -284,6 +392,19 @@ pub fn query(ctx: &Ctx, qs: &str, now: Ms) -> Result<(Vec<u8>, &'static str), St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lon_near_keeps_every_point_in_the_circle() {
+        let mut seed = 7u64;
+        let mut rnd = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 11) as f64 / (1u64 << 53) as f64 };
+        for _ in 0..200_000 {
+            let (lat, lon, rad) = (rnd() * 178.0 - 89.0, rnd() * 360.0 - 180.0, rnd() * 3000.0);
+            let (y, x) = (rnd() * 180.0 - 90.0, rnd() * 360.0 - 180.0);
+            if crate::track::dist_m(lat, lon, y, x) / 1852.0 <= rad {
+                assert!(super::lon_near(lat, lon, rad, x), "{lat} {lon} {rad} {y} {x}");
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
