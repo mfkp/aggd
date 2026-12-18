@@ -21,8 +21,9 @@ pub fn civil(ms: Ms) -> (i64, i64, i64) {
 
 const DAY: Ms = 86_400_000;
 
-/// One day's trace document as text: for each point its time, in tenths
-/// of a second since the epoch, and its row after the time. aggd's own
+/// One day's trace document as text: for each point its time, in
+/// hundredths of a second since the epoch (as both write them), and its
+/// row after the time. aggd's own
 /// files and readsb's both read this way.
 fn day_rows(doc: &str) -> Option<Vec<(u64, &str)>> {
     let at = doc.find("\"timestamp\":")? + 12;
@@ -55,7 +56,7 @@ fn day_rows(doc: &str) -> Option<Vec<(u64, &str)>> {
                 depth -= 1;
                 if depth == 0 {
                     let (t, rest) = doc[start..i].split_once(',')?;
-                    rows.push((((ts + t.trim().parse::<f64>().ok()?) * 10.0).round() as u64, rest));
+                    rows.push((((ts + t.trim().parse::<f64>().ok()?) * 100.0).round() as u64, rest));
                 }
             }
             _ => {}
@@ -73,7 +74,13 @@ fn with_rows_of(old: &str, fresh: &str) -> Option<String> {
     let mut rows = day_rows(fresh)?;
     let ours = rows.len();
     let old = day_rows(old)?;
-    let only: Vec<(u64, &str)> = old.iter().filter(|r| rows.binary_search_by_key(&r.0, |x| x.0).is_err()).copied().collect();
+    // a point of the file within 50 ms of one of the table's is that one
+    // (the two keep times to the hundredth from different origins)
+    let near = |t: u64| {
+        let i = rows.partition_point(|x| x.0 < t.saturating_sub(5));
+        i < rows.len() && rows[i].0 <= t + 5
+    };
+    let only: Vec<(u64, &str)> = old.iter().filter(|r| !near(r.0)).copied().collect();
     rows.extend(only);
     if rows.len() == ours {
         return None;
@@ -86,11 +93,11 @@ fn with_rows_of(old: &str, fresh: &str) -> Option<String> {
     let open = trace + fresh[trace..].find('[')? + 1;
     let mut out = String::with_capacity(fresh.len() + old.len() * 80);
     out.push_str(&fresh[..at]);
-    let _ = write!(out, " {:.3}", base as f64 / 10.0);
+    let _ = write!(out, " {:.3}", base as f64 / 100.0);
     out.push_str(&fresh[comma..open]);
     out.push_str(" \n");
     for (i, (t, rest)) in rows.iter().enumerate() {
-        let _ = write!(out, "[{:.2},{rest}]{}\n", (t - base) as f64 / 10.0, if i + 1 < rows.len() { "," } else { "" });
+        let _ = write!(out, "[{:.2},{rest}]{}\n", (t - base) as f64 / 100.0, if i + 1 < rows.len() { "," } else { "" });
     }
     out.push_str("]}\n");
     Some(out)
@@ -1753,7 +1760,7 @@ mod day_tests {
     }
 
     fn times(doc: &str) -> Vec<u64> {
-        day_rows(doc).unwrap().iter().map(|r| r.0 * 100).collect()
+        day_rows(doc).unwrap().iter().map(|r| r.0 * 10).collect()
     }
 
     /// The table after a restart without a state file, or after a crash,
