@@ -324,8 +324,9 @@ pub struct Aircraft {
     recent_i: u8,
     /// last forward per message class on the reduced stream
     pub reduce_last: [Ms; KINDS],
-    /// the same for a rate-limited BaseStation output
-    pub sbs_last: [Ms; KINDS],
+    /// the content key of the last frame of each class passed on (see
+    /// net::reduce_pass); the BaseStation output follows the same decisions
+    pub reduce_key: [u64; KINDS],
     pub json_port_last: Ms,
     /// receivers that heard this aircraft lately: (receiver, time)
     rx_recent: [(u64, u32); 8],
@@ -476,7 +477,7 @@ impl Aircraft {
             recent_cpr: [u64::MAX; 6],
             recent_i: 0,
             reduce_last: [0; KINDS],
-            sbs_last: [0; KINDS],
+            reduce_key: [0; KINDS],
             json_port_last: 0,
             rx_recent: [(0, 0); 8],
             last_rx: 0,

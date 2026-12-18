@@ -862,6 +862,7 @@ mod tests {
             receiver_count: false,
             forward_mlat: false,
             forward_mlat_sbs: false,
+            forward_mlat_reduced: false,
             sbs_reduce: false,
             web_root: None,
             history_dir: None,
