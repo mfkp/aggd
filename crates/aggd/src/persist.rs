@@ -21,8 +21,9 @@ pub fn civil(ms: Ms) -> (i64, i64, i64) {
 
 const DAY: Ms = 86_400_000;
 
-/// One day's trace document as text: for each point its time, in tenths
-/// of a second since the epoch, and its row after the time. aggd's own
+/// One day's trace document as text: for each point its time, in
+/// hundredths of a second since the epoch (as both write them), and its
+/// row after the time. aggd's own
 /// files and readsb's both read this way.
 fn day_rows(doc: &str) -> Option<Vec<(u64, &str)>> {
     let at = doc.find("\"timestamp\":")? + 12;
@@ -55,7 +56,7 @@ fn day_rows(doc: &str) -> Option<Vec<(u64, &str)>> {
                 depth -= 1;
                 if depth == 0 {
                     let (t, rest) = doc[start..i].split_once(',')?;
-                    rows.push((((ts + t.trim().parse::<f64>().ok()?) * 10.0).round() as u64, rest));
+                    rows.push((((ts + t.trim().parse::<f64>().ok()?) * 100.0).round() as u64, rest));
                 }
             }
             _ => {}
@@ -73,7 +74,13 @@ fn with_rows_of(old: &str, fresh: &str) -> Option<String> {
     let mut rows = day_rows(fresh)?;
     let ours = rows.len();
     let old = day_rows(old)?;
-    let only: Vec<(u64, &str)> = old.iter().filter(|r| rows.binary_search_by_key(&r.0, |x| x.0).is_err()).copied().collect();
+    // a point of the file within 50 ms of one of the table's is that one
+    // (the two keep times to the hundredth from different origins)
+    let near = |t: u64| {
+        let i = rows.partition_point(|x| x.0 < t.saturating_sub(5));
+        i < rows.len() && rows[i].0 <= t + 5
+    };
+    let only: Vec<(u64, &str)> = old.iter().filter(|r| !near(r.0)).copied().collect();
     rows.extend(only);
     if rows.len() == ours {
         return None;
@@ -86,11 +93,11 @@ fn with_rows_of(old: &str, fresh: &str) -> Option<String> {
     let open = trace + fresh[trace..].find('[')? + 1;
     let mut out = String::with_capacity(fresh.len() + old.len() * 80);
     out.push_str(&fresh[..at]);
-    let _ = write!(out, " {:.3}", base as f64 / 10.0);
+    let _ = write!(out, " {:.3}", base as f64 / 100.0);
     out.push_str(&fresh[comma..open]);
     out.push_str(" \n");
     for (i, (t, rest)) in rows.iter().enumerate() {
-        let _ = write!(out, "[{:.2},{rest}]{}\n", (t - base) as f64 / 10.0, if i + 1 < rows.len() { "," } else { "" });
+        let _ = write!(out, "[{:.2},{rest}]{}\n", (t - base) as f64 / 100.0, if i + 1 < rows.len() { "," } else { "" });
     }
     out.push_str("]}\n");
     Some(out)
@@ -442,8 +449,14 @@ pub fn write_history_all(ctx: &Ctx, dir: &str, threads: usize) -> usize {
 /// The file before these (`state.zst`, magic `aggdst01`, up to 0.1.2) was
 /// every point unpacked to 36 bytes and the whole compressed again, and
 /// it left out the details.
-const MAGIC: &[u8; 8] = b"aggdst02";
-const MAGIC_ADD: &[u8; 8] = b"aggdsa02";
+/// 03: the same layout as 02, with each point's hundredths of a second in
+/// the top four bits of its address type. A build that reads 02 only
+/// would take those bits for part of the type, so it is kept from 03
+/// files (it starts without them); 02 files are read as they were.
+const MAGIC: &[u8; 8] = b"aggdst03";
+const MAGIC_ADD: &[u8; 8] = b"aggdsa03";
+const MAGIC_02: &[u8; 8] = b"aggdst02";
+const MAGIC_ADD_02: &[u8; 8] = b"aggdsa02";
 const FILE: &str = "state.bin";
 const FILE_ADD: &str = "state.add";
 const MAGIC_V1: &[u8; 8] = b"aggdst01";
@@ -478,6 +491,13 @@ fn bad() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, "state file is damaged")
 }
 
+/// The header of a version 02 file: its details were DETAIL_02 bytes.
+fn head_02(magic: &[u8; 8]) -> [u8; HEAD] {
+    let mut h = head(magic, 0);
+    h[9] = trace::DETAIL_02 as u8;
+    h
+}
+
 fn head(magic: &[u8; 8], id: u64) -> [u8; HEAD] {
     let mut h = [0u8; HEAD];
     h[..8].copy_from_slice(magic);
@@ -490,7 +510,7 @@ fn head(magic: &[u8; 8], id: u64) -> [u8; HEAD] {
 fn whole_id(dir: &str) -> Option<u64> {
     let mut h = [0u8; HEAD];
     std::fs::File::open(format!("{dir}/{FILE}")).ok()?.read_exact(&mut h).ok()?;
-    (h[..10] == head(MAGIC, 0)[..10]).then(|| u64::from_le_bytes(h[10..].try_into().unwrap()))
+    (h[..10] == head(MAGIC, 0)[..10] || h[..10] == head_02(MAGIC_02)[..10]).then(|| u64::from_le_bytes(h[10..].try_into().unwrap()))
 }
 
 /// Write a state file under its temporary name, whole and (with `sync`)
@@ -672,9 +692,14 @@ fn read_file(file: std::fs::File, magic: &[u8; 8], mut each: impl FnMut(u32, tra
     let mut f = std::io::BufReader::with_capacity(1 << 20, file);
     let mut h = [0u8; HEAD];
     f.read_exact(&mut h).map_err(|_| bad())?;
-    if h[..10] != head(magic, 0)[..10] {
+    let older = if magic == MAGIC { MAGIC_02 } else if magic == MAGIC_ADD { MAGIC_ADD_02 } else { magic };
+    let detail = if h[..10] == head(magic, 0)[..10] {
+        trace::DETAIL
+    } else if older != magic && h[..10] == head_02(older)[..10] {
+        trace::DETAIL_02
+    } else {
         return Err(bad());
-    }
+    };
     let id = u64::from_le_bytes(h[10..].try_into().unwrap());
     let mut raw = Vec::new();
     let mut found = 0u64;
@@ -706,7 +731,7 @@ fn read_file(file: std::fs::File, magic: &[u8; 8], mut each: impl FnMut(u32, tra
             }
             let addr = u32::from_le_bytes(b[..4].try_into().unwrap());
             b = &b[4..];
-            traces.push((addr, trace::Trace::load(&mut b).ok_or_else(bad)?));
+            traces.push((addr, trace::Trace::load_as(&mut b, detail).ok_or_else(bad)?));
         }
         if !b.is_empty() {
             return Err(bad());
@@ -876,6 +901,7 @@ mod tests {
 
     fn detail(addr: u32, t: Ms) -> trace::Detail {
         let mut d: trace::Detail = unsafe { std::mem::zeroed() };
+        (d.wd, d.ws, d.oat, d.tat, d.track_rate, d.nav_alt_fms) = (u16::MAX, u16::MAX, i16::MIN, i16::MIN, f32::NAN, u32::MAX);
         d.t = t;
         d.callsign = *b"AZA1234 ";
         d.squawk = (addr % 7777) as u16;
@@ -1749,7 +1775,7 @@ mod day_tests {
     }
 
     fn times(doc: &str) -> Vec<u64> {
-        day_rows(doc).unwrap().iter().map(|r| r.0 * 100).collect()
+        day_rows(doc).unwrap().iter().map(|r| r.0 * 10).collect()
     }
 
     /// The table after a restart without a state file, or after a crash,
