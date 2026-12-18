@@ -811,11 +811,32 @@ fn apart_m(a: &Point, b: &Point) -> f64 {
 ///   2 kt: every 18 and 9 s; 5 to 20 kt: every 3.5 s at 30 s). A turn
 ///   on the ground brought no points of its own.
 ///
+/// Those flights sent a position every 0.5 s, and readsb looks ahead by
+/// the time since the position before (`due_after`): its "half a second
+/// more" is that. On real traffic, positions 1 to 3 s apart, the interval's
+/// point comes before 30 s and taxiing aircraft get points sooner. Ground
+/// speed changes count from 5 kt below 10,000 ft. Fitted on positions
+/// readsb took from an hour of bhs1's input (`fit_against_readsb`): aggd
+/// kept 89.8 % as many points as readsb before, 97.1 % now.
+///
 /// Not matched: readsb also keeps a point 350 ft from the last above
 /// 12,000 ft about one time in four, by a rule not found; and an
 /// aircraft that sends no track gets points from a track readsb works
 /// out from its positions.
+const LOW_GS_STEP_FT: i32 = 10_000;
+
 pub fn due(last: &Point, p: &Point, interval: Ms, dense: bool) -> bool {
+    due_after(last, p, interval, dense, 500)
+}
+
+/// `due`, knowing the time since the position heard before `p` (`gap`).
+/// readsb keeps the interval's point at the last position before the
+/// interval would be passed, going by that gap: level flights at a
+/// position every 0.5, 1, 2.5 and 4 s had points 29.6, 29.1, 27.6 and
+/// 28.1 s apart, and at random gaps of 0.5 to 5 s 26.2 to 30.0
+/// (`cadence_probe.py` in the capture-replay set). At an even 0.5 s from
+/// the last point, 30.0 (29.5 and 0.5 are not past 30).
+pub fn due_after(last: &Point, p: &Point, interval: Ms, dense: bool, gap: Ms) -> bool {
     let dt_ms = p.t.saturating_sub(last.t);
     // (times are kept in tenths of a second)
     if dt_ms < 100 {
@@ -823,13 +844,19 @@ pub fn due(last: &Point, p: &Point, interval: Ms, dense: bool) -> bool {
     }
     let dt = dt_ms as f64 / 1000.0;
     let every = interval as f64 / 1000.0;
+    // the time since the position before this one, which readsb adds to
+    // the time since the last point wherever it looks ahead (the probes'
+    // positions came every 0.5 s, which the rules first measured had as a
+    // constant; on real traffic they come every 1 to 3 s and more)
+    let ahead = dt + gap as f64 / 1000.0;
     let ground = p.alt == GROUND;
     if ground != (last.alt == GROUND) {
         return true;
     }
     let still = ground && (p.gs == u16::MAX || p.gs < 10);
     // (an aircraft standing still: 30 s at 30, and 18 to 20 s at 10)
-    if dt_ms >= if still { interval.max(20_000) } else { interval } {
+    let every_ms = if still { interval.max(20_000) } else { interval };
+    if dt_ms >= every_ms || dt_ms + gap > every_ms {
         return true;
     }
     if dense && (dt_ms >= 3000 || (dt_ms >= 1000 && (p.lat, p.lon) != (last.lat, last.lon))) {
@@ -837,14 +864,14 @@ pub fn due(last: &Point, p: &Point, interval: Ms, dense: bool) -> bool {
     }
     if !ground && p.track != u16::MAX && last.track != u16::MAX {
         let turn = angle_diff(p.track as f32 / 10.0, last.track as f32 / 10.0) as f64;
-        if turn * (dt + 0.5) >= 18.0 || (dt <= 1.5 && turn >= 11.25 - 2.5 * dt) {
+        if turn * ahead >= 18.0 || (dt <= 1.5 && turn >= 11.25 - 2.5 * dt) {
             return true;
         }
     }
     if ground {
         // (without a speed, the distance: a knot for a second is 0.514 m)
-        let run = if p.gs != u16::MAX { p.gs as f64 / 10.0 * (dt + 0.5) } else { apart_m(last, p) / 0.514_444 + 0.5 };
-        return run >= 80.0 || (run >= 18.5 && dt >= (every / 10.0).max(2.0) + 0.25);
+        let run = if p.gs != u16::MAX { p.gs as f64 / 10.0 * ahead } else { apart_m(last, p) / 0.514_444 + gap as f64 / 1000.0 };
+        return run >= 80.0 || (run >= 18.5 && ahead >= (every / 10.0).max(2.0) + 0.75);
     }
     // barometric altitude where both points have it, else geometric
     let (alt, was) = if p.alt != NONE && last.alt != NONE { (p.alt, last.alt) } else { (p.alt_geom, last.alt_geom) };
@@ -861,7 +888,9 @@ pub fn due(last: &Point, p: &Point, interval: Ms, dense: bool) -> bool {
             return true;
         }
     }
-    if p.gs != u16::MAX && last.gs != u16::MAX && (p.gs as i32 - last.gs as i32).abs() >= 100 {
+    // ground speed: 10 kt, and 5 kt low down
+    let low = { let a = if p.alt != NONE { p.alt } else { p.alt_geom }; a != NONE && a <= LOW_GS_STEP_FT };
+    if p.gs != u16::MAX && last.gs != u16::MAX && (p.gs as i32 - last.gs as i32).abs() >= if low { 50 } else { 100 } {
         return true;
     }
     p.rate != i16::MIN && last.rate != i16::MIN && (p.rate as i32 - last.rate as i32).abs() > 200
@@ -951,7 +980,8 @@ pub fn add(a: &mut Aircraft, now: Ms, interval: Ms) {
             }
         }
         let stale = silent >= GAP_STALE_MS;
-        if !stale && !due(&last, &point, interval, dense) {
+        let gap = prev.map_or(0, |q| now.saturating_sub(q.t()));
+        if !stale && !due_after(&last, &point, interval, dense, gap) {
             return;
         }
         if stale {
@@ -1659,6 +1689,94 @@ mod rule_tests {
             add(a, now, interval);
             ms += 500;
         }
+    }
+
+    /// Not a test: the positions readsb took on real traffic
+    /// (FIT_DIR/fit_pos.csv, made by target/capture-replay/fit_csv.py from
+    /// its --net-json-port) played through `add`, and the points kept set
+    /// against the ones readsb kept (fit_kept.csv), by what the aircraft
+    /// was doing. FIT_SINCE and FIT_UNTIL (ms) bound the positions scored.
+    ///   FIT_DIR=... FIT_SINCE=... FIT_UNTIL=... cargo test --release -p aggd fit_against_readsb -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn fit_against_readsb() {
+        use std::collections::HashMap;
+        let dir = std::env::var("FIT_DIR").expect("FIT_DIR");
+        let since: u64 = std::env::var("FIT_SINCE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let until: u64 = std::env::var("FIT_UNTIL").ok().and_then(|v| v.parse().ok()).unwrap_or(u64::MAX);
+        let mut kept_r: HashMap<String, Vec<u64>> = HashMap::new();
+        for line in std::fs::read_to_string(format!("{dir}/fit_kept.csv")).unwrap().lines() {
+            let mut f = line.split(',');
+            let h = f.next().unwrap().to_string();
+            let mut v: Vec<u64> = f.filter_map(|x| x.parse().ok()).collect();
+            v.sort();
+            kept_r.insert(h, v);
+        }
+        struct P { t: u64, lat: f64, lon: f64, alt: Option<i32>, ground: bool, geom: Option<i32>, gs: Option<f32>, track: Option<f32>, rate: Option<i32>, grate: Option<i32> }
+        let mut by: HashMap<String, Vec<P>> = HashMap::new();
+        for line in std::fs::read_to_string(format!("{dir}/fit_pos.csv")).unwrap().lines() {
+            let f: Vec<&str> = line.split(',').collect();
+            let num = |i: usize| f.get(i).and_then(|x| x.parse::<f64>().ok());
+            by.entry(f[0].to_string()).or_default().push(P {
+                t: f[1].parse().unwrap(), lat: f[2].parse().unwrap(), lon: f[3].parse().unwrap(),
+                alt: if f[4] == "G" { None } else { num(4).map(|v| v as i32) }, ground: f[4] == "G",
+                geom: num(5).map(|v| v as i32), gs: num(6).map(|v| v as f32), track: num(7).map(|v| v as f32),
+                rate: num(8).map(|v| v as i32), grate: num(9).map(|v| v as i32),
+            });
+        }
+        let near = |v: &[u64], t: u64| {
+            let i = v.partition_point(|&x| x + 60 < t);
+            i < v.len() && v[i] <= t + 60
+        };
+        let state = |p: &P| -> &'static str {
+            if p.ground {
+                let g = p.gs.unwrap_or(0.0);
+                return if g < 3.0 { "ground 0-3" } else if g < 10.0 { "ground 3-10" } else if g < 30.0 { "ground 10-30" } else { "ground 30+" };
+            }
+            let a = p.alt.or(p.geom).unwrap_or(0);
+            if a < 10_000 { "air <10k" } else if a < 20_000 { "air 10-20k" } else { "air 20k+" }
+        };
+        let mut tally: std::collections::BTreeMap<&str, [u64; 4]> = Default::default();
+        for (h, mut ps) in by {
+            let Some(kr) = kept_r.get(&h) else { continue };
+            let Ok(addr) = u32::from_str_radix(h.trim_start_matches('~'), 16) else { continue };
+            ps.sort_by_key(|p| p.t);
+            let mut a = Aircraft::new(addr, ps[0].t.saturating_sub(1000));
+            a.rel = 1;
+            for p in &ps {
+                let src = Source::Adsb;
+                let t = p.t;
+                a.pos = F { v: (p.lat, p.lon), t, src, long: false };
+                a.ground = F { v: p.ground, t, src, long: false };
+                if let Some(v) = p.alt { a.alt_baro = F { v, t, src, long: false }; }
+                if let Some(v) = p.geom { a.alt_geom = F { v, t, src, long: false }; }
+                if let Some(v) = p.gs { a.gs = F { v, t, src, long: false }; }
+                if let Some(v) = p.track { a.track = F { v, t, src, long: false }; }
+                if let Some(v) = p.rate { a.baro_rate = F { v, t, src, long: false }; }
+                if let Some(v) = p.grate { a.geom_rate = F { v, t, src, long: false }; }
+                settle(&mut a, t);
+                add(&mut a, t, 30_000);
+            }
+            let ks: Vec<u64> = a.trace.all().0.iter().map(|p| p.t()).collect();
+            for p in &ps {
+                if p.t < since || p.t > until {
+                    continue;
+                }
+                let (r, s) = (near(kr, p.t), near(&ks, p.t));
+                let e = tally.entry(state(p)).or_default();
+                e[0] += 1;
+                e[1] += r as u64;
+                e[2] += s as u64;
+                e[3] += (r && s) as u64;
+            }
+        }
+        println!("{:14} {:>9} {:>9} {:>9} {:>8} {:>8} {:>8}", "state", "positions", "readsb", "aggd", "both", "only r", "only a");
+        let mut sum = [0u64; 4];
+        for (k, v) in &tally {
+            println!("{:14} {:>9} {:>9} {:>9} {:>8} {:>8} {:>8}", k, v[0], v[1], v[2], v[3], v[1] - v[3], v[2] - v[3]);
+            for i in 0..4 { sum[i] += v[i]; }
+        }
+        println!("{:14} {:>9} {:>9} {:>9} {:>8} {:>8} {:>8}   aggd/readsb {:.3}, agreement {:.3}", "ALL", sum[0], sum[1], sum[2], sum[3], sum[1] - sum[3], sum[2] - sum[3], sum[2] as f64 / sum[1] as f64, sum[3] as f64 / (sum[1] + sum[2] - sum[3]) as f64);
     }
 
     fn kept(a: &Aircraft) -> Vec<(f64, u8)> {
