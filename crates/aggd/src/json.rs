@@ -230,6 +230,7 @@ pub fn aircraft(o: &mut String, a: &Aircraft, v: &View<'_>, extra: Option<(f64, 
             a.rc,
             a.pos.age_s(now)
         );
+        gps_ok(o, a, now);
         if let Some((slat, slon)) = v.site {
             let _ = write!(
                 o,
@@ -263,6 +264,8 @@ pub fn aircraft(o: &mut String, a: &Aircraft, v: &View<'_>, extra: Option<(f64, 
                     a.pos.v.0,
                     a.pos.v.1
                 );
+            } else {
+                gps_ok(o, a, now);
             }
         }
     }
@@ -452,6 +455,14 @@ pub fn listed(a: &Aircraft, now: Ms, window: Ms) -> bool {
     // MSG,8), and counts each line in messages; the position of the first
     // it does not show.
     ((a.messages >= 2 || a.sbs_fed) && now.saturating_sub(a.checked) <= window) || (matches!(a.pos.src, Source::Jaero | Source::Mlat) && a.pos.valid(now))
+}
+
+/// gpsOkBefore, gpsOkLat and gpsOkLon of an aircraft whose stated
+/// accuracy fell (track::nacp_integrity), as readsb writes them.
+fn gps_ok(o: &mut String, a: &Aircraft, now: Ms) {
+    if let Some((t, lat, lon)) = a.nacp_lost_shown(now) {
+        let _ = write!(o, ",\"gpsOkBefore\":{:.1},\"gpsOkLat\":{lat:.6},\"gpsOkLon\":{lon:.6}", t as f64 / 1000.0);
+    }
 }
 
 #[cfg(test)]

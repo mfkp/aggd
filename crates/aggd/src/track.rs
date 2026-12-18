@@ -235,6 +235,15 @@ pub struct Aircraft {
     pub ver_t: Ms,
     /// when an extended squitter said it has no position to give
     pub gps_lost: Ms,
+    /// GPS integrity lost (readsb's gpsOkBefore from NACp): when a status
+    /// message first gave NACp below 3 after one that gave 3 or more, and
+    /// where the aircraft was then (0: not lost)
+    pub nacp_lost: Ms,
+    pub nacp_lost_at: (f64, f64),
+    /// shown once a status message finds it lost for over 90 s
+    pub nacp_lost_shown: bool,
+    /// the last status message gave NACp 3 or more
+    pub nacp_good: bool,
     pub gva: F<u8>,
     pub sda: F<u8>,
     pub pos: F<(f64, f64)>,
@@ -430,6 +439,10 @@ impl Aircraft {
             adsb_pos: 0,
             ver_t: 0,
             gps_lost: 0,
+            nacp_lost: 0,
+            nacp_lost_at: (0.0, 0.0),
+            nacp_lost_shown: false,
+            nacp_good: false,
             gva: F::default(),
             sda: F::default(),
             pos: F::default(),
@@ -1124,6 +1137,7 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
     }
     if let Some(v) = op.nac_p {
         a.nac_p.accept(v, src, now);
+        nacp_integrity(a, v, now);
     }
     if let Some(v) = op.sil {
         a.sil.accept(v, src, now);
@@ -1500,6 +1514,42 @@ fn held_against(a: &mut Aircraft, lat: f64, lon: f64, surface: bool, now: Ms, ke
             a.contra = Some((lat, lon, first, now, key));
             None
         }
+    }
+}
+
+/// readsb's gpsOkBefore, gpsOkLat and gpsOkLon for an aircraft whose
+/// stated position accuracy fell (tools: gps_probe, gps_probe2 in the
+/// capture-replay set, against readsb in Docker):
+/// - NACp below 3 (0, 1 and 2; not 3 to 8) in a status message after one
+///   with 3 or more marks the moment and the place then held; an aircraft
+///   whose NACp was never good is never marked, and NIC alone (type code
+///   18 positions with NACp 9) marks nothing;
+/// - the fields show once a status message finds it so for over 90 s
+///   (with status every 5 s they appeared 91 to 96 s on), never if NACp
+///   is good again before;
+/// - they go with the first status message that gives 3 or more again,
+///   and 900 s after the moment whatever comes.
+fn nacp_integrity(a: &mut Aircraft, v: u8, now: Ms) {
+    if v >= 3 {
+        a.nacp_good = true;
+        a.nacp_lost = 0;
+        a.nacp_lost_shown = false;
+        return;
+    }
+    if a.nacp_good && a.nacp_lost == 0 && a.pos.src != Source::Invalid {
+        a.nacp_lost = now;
+        a.nacp_lost_at = a.pos.v;
+    }
+    a.nacp_good = false;
+    if a.nacp_lost != 0 && now.saturating_sub(a.nacp_lost) > 90_000 {
+        a.nacp_lost_shown = true;
+    }
+}
+
+impl Aircraft {
+    /// readsb's gpsOk* fields from NACp: (when, lat, lon) while shown.
+    pub fn nacp_lost_shown(&self, now: Ms) -> Option<(Ms, f64, f64)> {
+        (self.nacp_lost_shown && now.saturating_sub(self.nacp_lost) <= 900_000).then(|| (self.nacp_lost, self.nacp_lost_at.0, self.nacp_lost_at.1))
     }
 }
 
