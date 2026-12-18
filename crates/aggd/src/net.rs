@@ -460,6 +460,11 @@ fn handle_frame(ctx: &Ctx, link: &mut Link<'_>, rid: u64, f: &Frame<'_>, now: Ms
             if position {
                 a.confirm_position(rid, now);
                 client.positions.fetch_add(1, Ordering::Relaxed);
+                // counted again for stats.json, as readsb counts every copy
+                ctx.stats.dup_by_type[(a.addr_type as usize).min(13)].fetch_add(1, Ordering::Relaxed);
+                if matches!(df, 17 | 18) && frame.len() == 14 {
+                    if matches!(frame[4] >> 3, 5..=8) { &ctx.stats.cpr_surface } else { &ctx.stats.cpr_airborne }.fetch_add(1, Ordering::Relaxed);
+                }
                 if a.pos.src == Source::Adsb && !a.pos_surface {
                     note_position(ext, rid, a.pos.v.0, a.pos.v.1, trusted);
                 }
