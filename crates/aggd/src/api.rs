@@ -148,13 +148,16 @@ pub struct Snapshot {
     json: Vec<u8>,
     /// the binCraft record of each row, in row order
     bin: Vec<u8>,
+    /// rows with a position shown, by latitude: a box or a circle looks at
+    /// its band of latitude only (readsb answers a box in 0.01-0.2 ms)
+    by_lat: Vec<(f64, u32)>,
 }
 
 impl Snapshot {
     pub fn take(ctx: &Ctx, now: Ms) -> Snapshot {
         let view: View = ctx.view(now);
         let window = ctx.cfg.list_window_ms;
-        let mut snap = Snapshot { now, messages: ctx.store.messages(), rows: Vec::with_capacity(16_384), json: Vec::with_capacity(8 << 20), bin: Vec::with_capacity(2 << 20) };
+        let mut snap = Snapshot { now, messages: ctx.store.messages(), rows: Vec::with_capacity(16_384), json: Vec::with_capacity(8 << 20), bin: Vec::with_capacity(2 << 20), by_lat: Vec::new() };
         let mut s = String::with_capacity(1024);
         for shard in ctx.store.shards() {
             let mut shard = shard.lock();
@@ -181,7 +184,16 @@ impl Snapshot {
                 });
             }
         }
+        snap.by_lat = snap.rows.iter().enumerate().filter(|(_, r)| r.shown).map(|(i, r)| (r.lat, i as u32)).collect();
+        snap.by_lat.sort_by(|a, b| a.0.total_cmp(&b.0));
         snap
+    }
+
+    /// Rows whose shown position lies between latitudes `s` and `n`.
+    fn band(&self, s: f64, n: f64) -> impl Iterator<Item = usize> + '_ {
+        let lo = self.by_lat.partition_point(|x| x.0 < s);
+        let hi = self.by_lat.partition_point(|x| x.0 <= n);
+        self.by_lat[lo..hi.max(lo)].iter().map(|x| x.1 as usize)
     }
 
     /// aircraft.json.
@@ -257,7 +269,27 @@ pub fn query(snap: &Snapshot, ctx: &Ctx, qs: &str) -> Result<(Vec<u8>, &'static 
             }
         }
     } else {
-        for (i, r) in snap.rows.iter().enumerate() {
+        // only boxes and circles: their bands of latitude, each row once
+        let geo = q.bases.iter().all(|b| matches!(b, Base::Box(..) | Base::Circle(..)));
+        let candidates: Vec<usize> = if geo {
+            let mut v: Vec<usize> = Vec::new();
+            for b in &q.bases {
+                match b {
+                    Base::Box(s, n, _, _) => v.extend(snap.band(*s, *n)),
+                    Base::Circle(lat, _, rad, _) => v.extend(snap.band(lat - rad / 60.0, lat + rad / 60.0)),
+                    _ => {}
+                }
+            }
+            if q.bases.len() > 1 {
+                v.sort_unstable();
+                v.dedup();
+            }
+            v
+        } else {
+            (0..snap.rows.len()).collect()
+        };
+        for i in candidates {
+            let r = &snap.rows[i];
             let mut extra = None;
             let mut ok = false;
             for base in &q.bases {
