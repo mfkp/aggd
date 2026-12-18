@@ -148,6 +148,12 @@ fn filters(q: &Query, a: &Aircraft, now: Ms) -> bool {
     true
 }
 
+/// `?status`: readsb answers it with an empty 200 (a 503 only while it
+/// shuts down), for load balancers and health checks.
+pub fn is_status(qs: &str) -> bool {
+    qs.split('&').any(|p| p == "status" || p.starts_with("status="))
+}
+
 /// Answer a query string. Err is a message for a 400 response.
 pub fn query(ctx: &Ctx, qs: &str, now: Ms) -> Result<(Vec<u8>, &'static str), String> {
     let started = std::time::Instant::now();
@@ -269,6 +275,10 @@ pub fn query(ctx: &Ctx, qs: &str, now: Ms) -> Result<(Vec<u8>, &'static str), St
         }
         let _ = write!(o, "\n]\n,\"resultCount\": {}\n,\"ptime\": {:.3}\n}}\n", items.len(), ptime);
     }
+    // zstd without binCraft is the same JSON, compressed, as readsb sends it
+    if q.zstd {
+        return Ok((zstd::bulk::compress(&o, 1).unwrap_or_default(), "application/zstd"));
+    }
     Ok((o, "application/json"))
 }
 
@@ -288,5 +298,13 @@ mod tests {
         assert!(parse("circle=41.9,12.5").is_err());
         assert!(parse("closest=41.9,12.5,100&find_hex=302025").is_err());
         assert!(matches!(&parse("find_hex=~abc123,4ca2d6").unwrap().bases[0], Base::Hex(h) if h == &vec![0xabc123 | modes::NON_ICAO, 0x4ca2d6]));
+        assert!(parse("box=40,42,-75,-72&zstd").unwrap().zstd);
+    }
+
+    #[test]
+    fn status_query() {
+        assert!(is_status("status"));
+        assert!(is_status("status&x=1") && is_status("a=b&status="));
+        assert!(!is_status("") && !is_status("box=40,42,-75,-72") && !is_status("statusx"));
     }
 }

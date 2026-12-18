@@ -183,6 +183,7 @@ fn route(ctx: &Ctx, path: &str, query: &str, enc: Enc) -> Resp {
         // with a web interface, / is the page (its query string is the
         // page's own) and the API is at /re-api/
         "/" | "" if ctx.cfg.web_root.is_some() => static_file(ctx, "/index.html", enc).unwrap_or_else(|| text(404, "not found\n")),
+        "/" | "" | "/re-api" | "/re-api/" if api::is_status(query) => text(200, ""),
         "/" | "" | "/re-api" | "/re-api/" => match api::query(ctx, query, now) {
             Ok((body, ctype)) => dynamic(body, ctype, enc),
             Err(e) => text(400, &format!("{e}\n")),
