@@ -74,9 +74,13 @@ pub struct Detail {
     pub true_heading: f32,
 }
 
-/// A point as it is kept in memory: 24 bytes. Time is in tenths of a
-/// second, altitude in 25 ft steps, vertical rates in 64 ft/min steps
-/// (what the transponder sends), airspeed in 2 kt steps.
+/// A point as it is kept in memory: 24 bytes. Time is in hundredths of
+/// a second, as readsb writes it: the tenths in `t`, the hundredths
+/// digit in the top four bits of `addr_type` (whose values fit in the
+/// low four). Points kept before that digit existed have it 0, and read
+/// back as the tenths they were. Altitude is in 25 ft steps, vertical
+/// rates in 64 ft/min steps (what the transponder sends), airspeed in
+/// 2 kt steps.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct Packed {
@@ -100,7 +104,7 @@ const T0: Ms = 1_577_836_800_000;
 impl Packed {
     #[inline]
     pub fn t(&self) -> Ms {
-        T0 + self.t as u64 * 100
+        T0 + self.t as u64 * 100 + (self.addr_type >> 4) as u64 * 10
     }
 
     pub fn pack(p: &Point) -> Packed {
@@ -122,8 +126,10 @@ impl Packed {
             a => (a / 25).clamp(i16::MIN as i32 + 2, i16::MAX as i32) as i16,
         };
         let rate8 = |r: i16| if r == i16::MIN { i8::MIN } else { (r / 64).clamp(-127, 127) as i8 };
+        let since = p.t.saturating_sub(T0);
+        debug_assert!(p.addr_type < 16);
         Packed {
-            t: (p.t.saturating_sub(T0) / 100) as u32,
+            t: (since / 100) as u32,
             lat: p.lat,
             lon: p.lon,
             alt,
@@ -134,7 +140,7 @@ impl Packed {
             geom_rate: rate8(p.geom_rate),
             ias: if p.ias == u16::MAX { u8::MAX } else { (p.ias / 2).min(254) as u8 },
             flags,
-            addr_type: p.addr_type,
+            addr_type: (p.addr_type & 15) | ((since % 100 / 10) as u8) << 4,
         }
     }
 
@@ -164,7 +170,7 @@ impl Packed {
             geom_rate: rate16(self.geom_rate),
             ias: if self.ias == u8::MAX { u16::MAX } else { self.ias as u16 * 2 },
             flags: self.flags & !FLAG_ALT_GEOM,
-            addr_type: self.addr_type,
+            addr_type: self.addr_type & 15,
         }
     }
 }
@@ -446,8 +452,8 @@ impl Trace {
         self.points.extend(more.iter().filter(|p| p.t() > floor));
         if self.points.len() > had {
             // (stable: of two at one time the trace's own comes first)
-            self.points.sort_by_key(|p| p.t);
-            self.points.dedup_by_key(|p| p.t);
+            self.points.sort_by_key(|p| p.t());
+            self.points.dedup_by_key(|p| p.t());
             self.tidy();
         }
     }
@@ -910,7 +916,7 @@ pub fn add(a: &mut Aircraft, now: Ms, interval: Ms) {
         let b = |f: &crate::track::F<bool>| f.get(now).map_or(-1, |v| v as i8);
         let n = |f: &crate::track::F<u8>| f.get(now).map_or(-1, |v| v as i8);
         let d = Detail {
-            // the point's own time, which is kept to a tenth of a
+            // the point's own time, which is kept to a hundredth of a
             // second: the two are matched by it when the trace is
             // served. (Stamped to the millisecond, 5 details of 8,453
             // points were ever shown.)
@@ -1092,9 +1098,8 @@ pub fn render(addr: u32, db: Option<&crate::db::Entry>, points: &[Packed], detai
         if !d.typ.is_empty() {
             let _ = write!(out, "\"t\":\"{}\",\n", crate::json::esc(&d.typ));
         }
-        if d.flags != 0 {
-            let _ = write!(out, "\"dbFlags\":{},\n", d.flags);
-        }
+        // (readsb writes it for every aircraft the database has, 0 too)
+        let _ = write!(out, "\"dbFlags\":{},\n", d.flags);
         if !d.desc.is_empty() {
             let _ = write!(out, "\"desc\":\"{}\",\n", crate::json::esc(&d.desc));
         }
@@ -1112,7 +1117,7 @@ pub fn render(addr: u32, db: Option<&crate::db::Entry>, points: &[Packed], detai
         // The numbers are whole ones scaled (millionths of a degree, tenths), and
         // written as such: as floats, formatting them took a quarter of
         // the process on a shadow of ~17,000 aircraft. A point's time is
-        // in tenths of a second, so to hundredths it ends in 0.
+        // in hundredths of a second, and so is the first point's, the base.
         out.push('[');
         decimal(out, (p.t - base) as i64 / 10, 2);
         out.push(',');
@@ -1231,9 +1236,17 @@ mod tests {
             let ms = tenths * 100;
             assert_eq!(whole(ms / 10, 2), format!("{:.2}", ms as f64 / 1000.0));
         }
-        // and a point's time is in tenths
-        let p = Packed::pack(&Point { t: 1_794_831_525_177, lat: 0, lon: 0, alt: NONE, alt_geom: NONE, gs: 0, track: 0, rate: 0, geom_rate: 0, ias: 0, flags: 0, addr_type: 0 });
-        assert_eq!(p.t() % 100, 0);
+        // and a point's time is in hundredths, as readsb writes it, with
+        // its address type kept beside it
+        let p = Packed::pack(&Point { t: 1_794_831_525_177, lat: 0, lon: 0, alt: NONE, alt_geom: NONE, gs: 0, track: 0, rate: 0, geom_rate: 0, ias: 0, flags: 0, addr_type: 13 });
+        assert_eq!((p.t(), p.unpack().t, p.unpack().addr_type), (1_794_831_525_170, 1_794_831_525_170, 13));
+        for ms in [0u64, 9, 10, 99, 100, 990, 999, 86_399_999] {
+            let p = Packed::pack(&Point { t: T0 + ms, lat: 0, lon: 0, alt: NONE, alt_geom: NONE, gs: 0, track: 0, rate: 0, geom_rate: 0, ias: 0, flags: 0, addr_type: 5 });
+            assert_eq!((p.t(), p.unpack().addr_type), (T0 + ms / 10 * 10, 5));
+        }
+        // a point kept before hundredths (digit 0) reads back as its tenths
+        let old = Packed { t: 12_345, addr_type: 5, ..Default::default() };
+        assert_eq!((old.t(), old.unpack().addr_type), (T0 + 1_234_500, 5));
     }
 }
 
