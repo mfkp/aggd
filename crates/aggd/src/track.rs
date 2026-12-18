@@ -12,8 +12,11 @@ pub type Ms = u64;
 /// A field stays valid this long after its last update.
 // (Measured against a running readsb whose file is up to a second old: on
 // recorded traffic it still showed a value 60.0 s old 9 times in 10 and
-// one 61.0 s old 1 time in 10.)
-pub const FIELD_TTL: Ms = 60_000;
+// one 61.0 s old 1 time in 10. Written every 0.1 s, readsb showed an ADS-B
+// and a BaseStation position 60.56 s old and not 60.66; on a replay of
+// bhs1's input positions 60.4 s old were shown on readsb only: it lets
+// them go somewhere in the second after 60 s, half a second on average.)
+pub const FIELD_TTL: Ms = 60_500;
 /// A lesser source may replace a field once the better one has been
 /// silent this long (on readsb: more than 14 s, at most 21 s; three
 /// times that for the rarely sent callsign).
