@@ -318,9 +318,34 @@ pub struct Ctx {
     pub heat: heatmap::Heatmap,
     pub state: persist::StateFiles,
     pub started: Ms,
+    /// what the query API and aircraft.json are made from (api::Snapshot)
+    pub snap: parking_lot::RwLock<Option<Arc<api::Snapshot>>>,
+    snap_taking: Mutex<()>,
 }
 
 impl Ctx {
+    /// The API snapshot, taken anew once it is a JSON interval old (by the
+    /// JSON writer each interval when there is one; else by whoever asks
+    /// first, one at a time).
+    pub fn snapshot(&self, now: Ms) -> Arc<api::Snapshot> {
+        let fresh = |s: &Option<Arc<api::Snapshot>>| s.as_ref().filter(|x| now.saturating_sub(x.now) < self.cfg.json_every_ms).cloned();
+        if let Some(s) = fresh(&self.snap.read()) {
+            return s;
+        }
+        let _one = self.snap_taking.lock();
+        if let Some(s) = fresh(&self.snap.read()) {
+            return s;
+        }
+        self.take_snapshot(now)
+    }
+
+    /// Take the API snapshot now and keep it.
+    pub fn take_snapshot(&self, now: Ms) -> Arc<api::Snapshot> {
+        let s = Arc::new(api::Snapshot::take(self, now));
+        *self.snap.write() = Some(s.clone());
+        s
+    }
+
     pub fn view(&self, now: Ms) -> json::View<'_> {
         json::View { now, reg: Some(&self.reg), receiver_count: self.cfg.receiver_count, site: self.cfg.site, long_db: self.cfg.long_db }
     }
@@ -593,6 +618,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         heat: heatmap::Heatmap::default(),
         state: persist::StateFiles::default(),
         started: now_ms(),
+        snap: Default::default(),
+        snap_taking: Default::default(),
     });
 
     if let Some(dir) = &cli.write_state {
@@ -783,7 +810,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 let (c, dir) = (c.clone(), dir.clone());
                 let res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                     let now = now_ms();
-                    write_atomic(&dir, "aircraft.json", &json::aircraft_json(&c.store, &c.view(now), c.cfg.list_window_ms))?;
+                    write_atomic(&dir, "aircraft.json", &c.take_snapshot(now).aircraft_json())?;
                     write_atomic(&dir, "clients.json", &c.reg.clients_json(now))?;
                     write_atomic(&dir, "receivers.json", &c.reg.receivers_json(now))?;
                     write_atomic(&dir, "stats.json", &c.stats_json(now))?;

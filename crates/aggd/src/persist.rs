@@ -855,6 +855,8 @@ mod tests {
             heat: Default::default(),
             state: Default::default(),
             started: NOON,
+            snap: Default::default(),
+            snap_taking: Default::default(),
         }
     }
 
