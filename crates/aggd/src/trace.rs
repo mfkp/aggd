@@ -825,6 +825,7 @@ fn apart_m(a: &Point, b: &Point) -> f64 {
 /// out from its positions.
 const LOW_GS_STEP_FT: i32 = 10_000;
 
+#[cfg(test)]
 pub fn due(last: &Point, p: &Point, interval: Ms, dense: bool) -> bool {
     due_after(last, p, interval, dense, 500)
 }
