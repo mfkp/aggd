@@ -321,6 +321,9 @@ pub struct Ctx {
     /// what the query API and aircraft.json are made from (api::Snapshot)
     pub snap: parking_lot::RwLock<Option<Arc<api::Snapshot>>>,
     snap_taking: Mutex<()>,
+    /// whether the JSON writer takes the snapshot (then a query uses the
+    /// one it has while the writer takes the next)
+    snap_written: std::sync::atomic::AtomicBool,
 }
 
 impl Ctx {
@@ -328,7 +331,13 @@ impl Ctx {
     /// JSON writer each interval when there is one; else by whoever asks
     /// first, one at a time).
     pub fn snapshot(&self, now: Ms) -> Arc<api::Snapshot> {
-        let fresh = |s: &Option<Arc<api::Snapshot>>| s.as_ref().filter(|x| now.saturating_sub(x.now) < self.cfg.json_every_ms).cloned();
+        // With the JSON writer taking one every interval, a query takes its
+        // own only once the writer is a whole interval late: taking one
+        // costs tens of milliseconds, and the query arriving while the
+        // writer took the next waited that long.
+        let every = self.cfg.json_every_ms;
+        let keep = if self.snap_written.load(std::sync::atomic::Ordering::Relaxed) { 2 * every } else { every };
+        let fresh = |s: &Option<Arc<api::Snapshot>>| s.as_ref().filter(|x| now.saturating_sub(x.now) < keep).cloned();
         if let Some(s) = fresh(&self.snap.read()) {
             return s;
         }
@@ -620,6 +629,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         started: now_ms(),
         snap: Default::default(),
         snap_taking: Default::default(),
+        snap_written: Default::default(),
     });
 
     if let Some(dir) = &cli.write_state {
@@ -810,6 +820,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 let (c, dir) = (c.clone(), dir.clone());
                 let res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                     let now = now_ms();
+                    c.snap_written.store(true, std::sync::atomic::Ordering::Relaxed);
                     write_atomic(&dir, "aircraft.json", &c.take_snapshot(now).aircraft_json())?;
                     write_atomic(&dir, "clients.json", &c.reg.clients_json(now))?;
                     write_atomic(&dir, "receivers.json", &c.reg.receivers_json(now))?;

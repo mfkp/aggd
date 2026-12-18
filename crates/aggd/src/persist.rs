@@ -857,6 +857,7 @@ mod tests {
             started: NOON,
             snap: Default::default(),
             snap_taking: Default::default(),
+            snap_written: Default::default(),
         }
     }
 
