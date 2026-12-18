@@ -491,6 +491,13 @@ fn bad() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, "state file is damaged")
 }
 
+/// The header of a version 02 file: its details were DETAIL_02 bytes.
+fn head_02(magic: &[u8; 8]) -> [u8; HEAD] {
+    let mut h = head(magic, 0);
+    h[9] = trace::DETAIL_02 as u8;
+    h
+}
+
 fn head(magic: &[u8; 8], id: u64) -> [u8; HEAD] {
     let mut h = [0u8; HEAD];
     h[..8].copy_from_slice(magic);
@@ -503,7 +510,7 @@ fn head(magic: &[u8; 8], id: u64) -> [u8; HEAD] {
 fn whole_id(dir: &str) -> Option<u64> {
     let mut h = [0u8; HEAD];
     std::fs::File::open(format!("{dir}/{FILE}")).ok()?.read_exact(&mut h).ok()?;
-    (h[..10] == head(MAGIC, 0)[..10] || h[..10] == head(MAGIC_02, 0)[..10]).then(|| u64::from_le_bytes(h[10..].try_into().unwrap()))
+    (h[..10] == head(MAGIC, 0)[..10] || h[..10] == head_02(MAGIC_02)[..10]).then(|| u64::from_le_bytes(h[10..].try_into().unwrap()))
 }
 
 /// Write a state file under its temporary name, whole and (with `sync`)
@@ -686,9 +693,13 @@ fn read_file(file: std::fs::File, magic: &[u8; 8], mut each: impl FnMut(u32, tra
     let mut h = [0u8; HEAD];
     f.read_exact(&mut h).map_err(|_| bad())?;
     let older = if magic == MAGIC { MAGIC_02 } else if magic == MAGIC_ADD { MAGIC_ADD_02 } else { magic };
-    if h[..10] != head(magic, 0)[..10] && h[..10] != head(older, 0)[..10] {
+    let detail = if h[..10] == head(magic, 0)[..10] {
+        trace::DETAIL
+    } else if older != magic && h[..10] == head_02(older)[..10] {
+        trace::DETAIL_02
+    } else {
         return Err(bad());
-    }
+    };
     let id = u64::from_le_bytes(h[10..].try_into().unwrap());
     let mut raw = Vec::new();
     let mut found = 0u64;
@@ -720,7 +731,7 @@ fn read_file(file: std::fs::File, magic: &[u8; 8], mut each: impl FnMut(u32, tra
             }
             let addr = u32::from_le_bytes(b[..4].try_into().unwrap());
             b = &b[4..];
-            traces.push((addr, trace::Trace::load(&mut b).ok_or_else(bad)?));
+            traces.push((addr, trace::Trace::load_as(&mut b, detail).ok_or_else(bad)?));
         }
         if !b.is_empty() {
             return Err(bad());
@@ -887,6 +898,7 @@ mod tests {
 
     fn detail(addr: u32, t: Ms) -> trace::Detail {
         let mut d: trace::Detail = unsafe { std::mem::zeroed() };
+        (d.wd, d.ws, d.oat, d.tat, d.track_rate, d.nav_alt_fms) = (u16::MAX, u16::MAX, i16::MIN, i16::MIN, f32::NAN, u32::MAX);
         d.t = t;
         d.callsign = *b"AZA1234 ";
         d.squawk = (addr % 7777) as u16;

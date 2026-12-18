@@ -72,6 +72,37 @@ pub struct Detail {
     pub roll: f32,
     pub mag_heading: f32,
     pub true_heading: f32,
+    /// wind (direction from, speed; degrees and knots, rounded), outside
+    /// and total air temperature (degrees C, rounded), track rate and the
+    /// FMS selected altitude, as readsb's detail objects carry them;
+    /// absent: MAX, MIN, MIN, NaN, MAX (state files before 03 had none)
+    pub wd: u16,
+    pub ws: u16,
+    pub oat: i16,
+    pub tat: i16,
+    pub track_rate: f32,
+    pub nav_alt_fms: u32,
+}
+
+impl Detail {
+    /// The fields state files before version 03 did not have, absent.
+    const ADDED: [u8; DETAIL - DETAIL_02] = {
+        let mut b = [0u8; DETAIL - DETAIL_02];
+        let (wd, ws, oat, tat, rate, fms) = (u16::MAX.to_le_bytes(), u16::MAX.to_le_bytes(), i16::MIN.to_le_bytes(), i16::MIN.to_le_bytes(), f32::NAN.to_bits().to_le_bytes(), u32::MAX.to_le_bytes());
+        let parts: [&[u8]; 6] = [&wd, &ws, &oat, &tat, &rate, &fms];
+        let mut i = 0;
+        let mut k = 0;
+        while k < 6 {
+            let mut j = 0;
+            while j < parts[k].len() {
+                b[i] = parts[k][j];
+                i += 1;
+                j += 1;
+            }
+            k += 1;
+        }
+        b
+    };
 }
 
 /// A point as it is kept in memory: 24 bytes. Time is in hundredths of
@@ -242,8 +273,23 @@ struct Cold {
 
 pub const PACKED: usize = std::mem::size_of::<Packed>();
 pub const DETAIL: usize = std::mem::size_of::<Detail>();
+/// A detail as state files before version 03 hold it: the same fields up
+/// to `true_heading`.
+pub const DETAIL_02: usize = 72;
 // neither struct may have hidden padding: their bytes are read as they are
-const _: () = assert!(PACKED == 24 && DETAIL == 72 && std::mem::align_of::<Detail>() == 8);
+const _: () = assert!(PACKED == 24 && DETAIL == 88 && std::mem::align_of::<Detail>() == 8);
+
+/// Details of a state file before 03 (`DETAIL_02` bytes each, by column
+/// as chunks hold them) as this version's, the added fields absent.
+fn details_02(cols: &[u8]) -> Vec<u8> {
+    let old = rows(cols, DETAIL_02, true);
+    let mut new = Vec::with_capacity(old.len() / DETAIL_02 * DETAIL);
+    for d in old.chunks_exact(DETAIL_02) {
+        new.extend_from_slice(d);
+        new.extend_from_slice(&Detail::ADDED);
+    }
+    new
+}
 
 /// Open points at which the older ones are packed away, and how many stay.
 const OPEN_MAX: usize = 128;
@@ -588,6 +634,13 @@ impl Trace {
     /// bytes are not a trace; a chunk is checked by its size only, not
     /// unpacked (the file carries a checksum for the rest).
     pub fn load(b: &mut &[u8]) -> Option<Saved> {
+        Self::load_as(b, DETAIL)
+    }
+
+    /// `load` for a state file whose details are `detail` bytes: DETAIL,
+    /// or DETAIL_02 for a file before version 03, whose chunks are packed
+    /// again with the added fields absent.
+    pub fn load_as(b: &mut &[u8], detail: usize) -> Option<Saved> {
         fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
             if b.len() < n {
                 return None;
@@ -616,17 +669,31 @@ impl Trace {
             let (points, details, first, last) = (u32_(b)?, u32_(b)?, u64_(b)?, u64_(b)?);
             let n = u32_(b)? as usize;
             let z = take(b, n)?;
-            let size = points as u64 * PACKED as u64 + details as u64 * DETAIL as u64;
+            let size = points as u64 * PACKED as u64 + details as u64 * detail as u64;
             let follows = cold.last().map_or(true, |c| c.last < first);
             if points == 0 || first > last || !follows || zstd::zstd_safe::get_frame_content_size(z).ok().flatten() != Some(size) {
                 return None;
             }
-            cold.push(Cold { z: z.into(), points, details, first, last });
+            if detail == DETAIL {
+                cold.push(Cold { z: z.into(), points, details, first, last });
+            } else {
+                let raw = zstd::bulk::decompress(z, size as usize).ok().filter(|r| r.len() as u64 == size)?;
+                let np = points as usize * PACKED;
+                let mut out = raw[..np].to_vec();
+                columns(&details_02(&raw[np..]), DETAIL, true, &mut out);
+                let z = zstd::bulk::compress(&out, LEVEL_FAST).ok()?;
+                cold.push(Cold { z: z.into_boxed_slice(), points, details, first, last });
+            }
         }
         let tail = match take(b, 1)?[0] {
             0 => None,
             1 => Some(Box::new((from_bytes::<Packed>(take(b, PACKED)?)[0], None))),
-            2 => Some(Box::new((from_bytes::<Packed>(take(b, PACKED)?)[0], Some(from_bytes::<Detail>(take(b, DETAIL)?)[0])))),
+            2 => {
+                let p = from_bytes::<Packed>(take(b, PACKED)?)[0];
+                let raw = take(b, detail)?;
+                let d = if detail == DETAIL { from_bytes::<Detail>(raw)[0] } else { from_bytes::<Detail>(&[raw, &Detail::ADDED[..]].concat())[0] };
+                Some(Box::new((p, Some(d))))
+            }
             _ => return None,
         };
         // what was saved had a last point, and its chunks end with it
@@ -915,6 +982,7 @@ pub fn add(a: &mut Aircraft, now: Ms, interval: Ms) {
         a.trace_plain = 0;
         let b = |f: &crate::track::F<bool>| f.get(now).map_or(-1, |v| v as i8);
         let n = |f: &crate::track::F<u8>| f.get(now).map_or(-1, |v| v as i8);
+        let (wind, temps) = (a.wind_now(now), a.temps.get(now));
         let d = Detail {
             // the point's own time, which is kept to a hundredth of a
             // second: the two are matched by it when the trace is
@@ -949,6 +1017,12 @@ pub fn add(a: &mut Aircraft, now: Ms, interval: Ms) {
             roll: a.roll.get(now).unwrap_or(f32::NAN),
             mag_heading: a.mag_heading.get(now).unwrap_or(f32::NAN),
             true_heading: a.true_heading.get(now).unwrap_or(f32::NAN),
+            wd: wind.map_or(u16::MAX, |w| w.0.round() as u16),
+            ws: wind.map_or(u16::MAX, |w| w.1.round() as u16),
+            oat: temps.map_or(i16::MIN, |t| t.0.round() as i16),
+            tat: temps.map_or(i16::MIN, |t| t.1.round() as i16),
+            track_rate: a.track_rate.get(now).unwrap_or(f32::NAN),
+            nav_alt_fms: a.nav_alt_fms.get(now).unwrap_or(u32::MAX),
         };
         a.trace.details.push(d);
     } else {
@@ -1002,14 +1076,26 @@ fn detail_json(o: &mut String, d: &Detail, p: &Point) {
     if p.alt_geom != NONE {
         let _ = write!(o, ",\"alt_geom\":{}", p.alt_geom);
     }
+    if p.ias != u16::MAX {
+        let _ = write!(o, ",\"ias\":{}", p.ias);
+    }
     if d.tas != u16::MAX {
         let _ = write!(o, ",\"tas\":{}", d.tas);
     }
     if !d.mach.is_nan() {
         let _ = write!(o, ",\"mach\":{:.3}", d.mach);
     }
+    if d.wd != u16::MAX && d.ws != u16::MAX {
+        let _ = write!(o, ",\"wd\":{},\"ws\":{}", d.wd, d.ws);
+    }
+    if d.oat != i16::MIN && d.tat != i16::MIN {
+        let _ = write!(o, ",\"oat\":{},\"tat\":{}", d.oat, d.tat);
+    }
     if !d.track.is_nan() {
         let _ = write!(o, ",\"track\":{:.2}", d.track);
+    }
+    if !d.track_rate.is_nan() {
+        let _ = write!(o, ",\"track_rate\":{:.2}", d.track_rate);
     }
     if !d.roll.is_nan() {
         let _ = write!(o, ",\"roll\":{:.2}", d.roll);
@@ -1040,6 +1126,9 @@ fn detail_json(o: &mut String, d: &Detail, p: &Point) {
     }
     if d.nav_alt_mcp != u32::MAX {
         let _ = write!(o, ",\"nav_altitude_mcp\":{}", d.nav_alt_mcp);
+    }
+    if d.nav_alt_fms != u32::MAX {
+        let _ = write!(o, ",\"nav_altitude_fms\":{}", d.nav_alt_fms);
     }
     if !d.nav_heading.is_nan() {
         let _ = write!(o, ",\"nav_heading\":{:.2}", d.nav_heading);
@@ -1260,6 +1349,7 @@ mod cold_tests {
 
     fn detail(i: u32) -> Detail {
         let mut d: Detail = unsafe { std::mem::zeroed() };
+        (d.wd, d.ws, d.oat, d.tat, d.track_rate, d.nav_alt_fms) = (u16::MAX, u16::MAX, i16::MIN, i16::MIN, f32::NAN, u32::MAX);
         d.t = point(i).t();
         d.callsign = *b"AZA1234 ";
         d.nav_qnh = f32::NAN;
