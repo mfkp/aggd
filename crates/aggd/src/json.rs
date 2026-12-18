@@ -169,10 +169,12 @@ pub fn aircraft(o: &mut String, a: &Aircraft, v: &View<'_>, extra: Option<(f64, 
     }
     if let Some(x) = a.track.get(now) {
         let _ = write!(o, ",\"track\":{x:.2}");
-    } else if a.pos_shown(now) && !(a.on_ground(now) && a.true_heading_at(now).is_some()) {
-        // readsb shows one for every placed aircraft that reports no
-        // track (not for one on the ground that gives its heading):
-        // north until two positions 100 m apart have given it
+    } else if a.pos_shown(now) && !a.on_ground(now) {
+        // readsb shows one for every placed aircraft in the air that
+        // reports no track: north until two positions 100 m apart have
+        // given it. On the ground none (a replay of bhs1's real input:
+        // ~550 placed aircraft on the ground without a track, standing,
+        // slow, or with no speed at all, and none with calc_track)
         let x = if a.calc_track.t != 0 { a.calc_track.v } else { 0.0 };
         let _ = write!(o, ",\"calc_track\":{x:.0}");
     }
