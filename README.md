@@ -6,18 +6,24 @@ clients and downstream feeds work unchanged. It takes the place of readsb
 in its `--net-only` aggregator role. It is not a radio; on a receiver use
 [rx](https://github.com/flightportrait/rx).
 
-Status: experimental. It has been run beside readsb 3.16.21 on synthetic
-traffic, on recorded real traffic (25 minutes of one network's stream,
-about 700 aircraft, replayed to both), and live on that stream for eight
-hours at a time, and the two compared field by field; the numbers are
-below. **It has not yet carried a network in production**, nor run for
-days. The longest runs so far are two of 27 hours beside readsb: it
-stayed up and used 57 to 59 % of readsb's CPU time, but ended at 192 MB
-and 155 MB against readsb's 62 MB. Memory has since been reworked (see
-"Memory" below): with a day of history it holds about 82 MB, where a
-readsb keeping traces as well passed 100 MB within its first hour. The step before relying
-on it is a shadow run of days;
-[docs/MIGRATING.md](docs/MIGRATING.md) says how.
+Status: experimental. Since late November 2026 this branch has run as a
+shadow beside [adsb.win](https://adsb.win)'s production readsb
+(3.16.15), on the same input from around 1000 feeders and up to 19,000
+aircraft, and the two have been compared field by field every ten
+minutes. With 19,000 aircraft it uses about readsb's CPU time (0.98
+of it over ten minutes on 2026-12-18), though without readsb's API
+traffic or consumers on its outputs, and about half its memory (2.3 GB
+against 4.3 GB); 0.5 to 0.6 % of fields differ. **It has not yet carried that network's
+traffic for its users.** Before that it was run beside readsb 3.16.21
+on synthetic traffic, on recorded real traffic (25 minutes of one
+network's stream, about 700 aircraft, replayed to both), and live on
+that stream for eight hours at a time; the numbers are below. There
+the longest runs were two of 27 hours: it stayed up and used 57 to 59 %
+of readsb's CPU time, but ended at 192 MB and 155 MB against readsb's
+62 MB. Memory has since been reworked (see "Memory" below): with a day
+of history it holds about 82 MB, where a readsb keeping traces as well
+passed 100 MB within its first hour. The shadow run is how to try it
+before relying on it; [docs/MIGRATING.md](docs/MIGRATING.md) says how.
 
 ## Run
 
@@ -39,13 +45,19 @@ cargo build --release
 (`--net-only`, `--net-ingest`, `--write-json-globe-index`, …) are accepted
 and ignored. `Dockerfile` and `deploy/aggd.service` are there to start from.
 
+The state file (`--write-state`) is at version 03 since 2026-12-18 (trace
+times in hundredths of a second, more detail fields). A newer build reads
+the older versions; an older build cannot read version 03 and starts
+without traces, so going back loses the restored traces. The day files
+under `--write-globe-history` are kept either way.
+
 ## What it does
 
 | | |
 |---|---|
 | In | Beast (receiver UUID; forwarded receiver ids from trusted links); BaseStation: plain, MLAT results, JAERO ADS-C, priority; UAT (dump978 raw lines) |
-| Out, streams | Beast full, Beast reduced, either with receiver ids (`--net-receiver-id`; MLAT results included with `--forward-mlat`), BaseStation (optionally rate-limited, optionally with MLAT), BaseStation JAERO only, JSON position lines; each as a listener or an outbound connector |
-| Out, HTTP | `aircraft.json`, `receiver.json`, `clients.json`, `receivers.json`, `stats.json`, `status.json`, `aircraft.binCraft[.zst]`, `globe_N.binCraft[.zst]`, `globeMil_N…`, `traces/xx/trace_{full,recent}_HEX.json`, `/globe_history/…`, `/metrics` (Prometheus), and the re-api queries: `all`, `circle`, `closest`, `box`, `find_hex`, `find_callsign`, `find_reg`, `find_type` (combinable, as tar1090 does), the `filter_*` set, `jv2`, `binCraft`, `zstd` |
+| Out, streams | Beast full, Beast reduced, either with receiver ids (`--net-receiver-id`; MLAT results included with `--forward-mlat` on the full stream, and on the reduced one too with `--forward-mlat-reduced`), BaseStation (optionally rate-limited, optionally with MLAT), BaseStation JAERO only, JSON position lines; each as a listener or an outbound connector |
+| Out, HTTP | `aircraft.json`, `receiver.json`, `clients.json`, `receivers.json`, `stats.json`, `status.json`, `aircraft.binCraft[.zst]`, `globe_N.binCraft[.zst]`, `globeMil_N…`, `traces/xx/trace_{full,recent}_HEX.json`, `/globe_history/…`, `/metrics` (Prometheus), and the re-api queries: `status`, `all`, `circle`, `closest`, `box`, `find_hex`, `find_callsign`, `find_reg`, `find_type` (combinable, as tar1090 does), the `filter_*` set, `jv2`, `binCraft`, `zstd` |
 | Web | `--web-root DIR` serves a directory beside the data. With tar1090's html directory aggd is the whole map server: no nginx, nothing written to a tmpfs |
 | Kept | per-day trace files in tar1090's `globe_history` layout; traces across restarts; heat map files (`--heatmap N`); with `--write-traces`, each aircraft's live trace files beside the `--write-json` files, as readsb keeps them |
 | Decoded | DF0/4/5/11/16/17/18/20/21; ADS-B versions 0–2 (identification, surface and airborne position, velocity, emergency, ACAS advisories, target state, operational status), TIS-B and ADS-R; Comm-B registers 2,0 3,0 4,0 5,0 6,0 |
@@ -434,11 +446,19 @@ On the recorded traffic, in rough order of how often:
   the second alone. When the first stops, readsb shows the second 8 to
   45 s later and aggd 10 to 26 s; at 60 km and at 9,000 km apart readsb
   takes about 40 s whatever the message rate, by a rule not found.
-- The `box` and `circle` queries, asked of both on live traffic twelve
-  times: the same aircraft, but for one whose position was 59.9 s old
-  in readsb's answer and gone from aggd's, and one aggd had first
-  placed 0.3 s before. An aircraft or two more or fewer at any moment
-  is the two not answering at the same instant.
+- The re-api queries answer from a snapshot of the table taken with
+  `aircraft.json` each second, its placed aircraft sorted by latitude, so
+  a box or circle looks only at its band. On a replay of adsb.win's
+  input (9,000 aircraft), asked 200 times each: the same aircraft as
+  readsb; small boxes, circles and `closest` 1.5 to 2 times faster than
+  readsb, `all` (4 MB) about 1 ms slower at the median (7.0 ms against
+  5.9), and the slowest 1 % of every query faster than readsb's. A query
+  takes a snapshot itself only when the writer is a whole interval late:
+  before that change, a query arriving while the writer took the next
+  waited tens of milliseconds. Asked of both on live traffic before the
+  snapshot, twelve times: the same aircraft, but for one whose position
+  was 59.9 s old in readsb's answer and gone from aggd's (fields now
+  last 60.5 s, below), and one aggd had first placed 0.3 s before.
 - An aircraft placed by a BaseStation feed and heard directly as well
   (`tools/sbs_src_probe.py`): version, accuracy figures and kind change
   at the same moments in both; a new aircraft is shown a second or two
@@ -456,10 +476,21 @@ On the recorded traffic, in rough order of how often:
   ADS-C reports waiting, and no position, is called `adsc`: readsb's
   own answer moved between runs (102 s and 146 s after the same input).
 - The reduced Beast stream carries frames unaltered, with the receiver's
-  timestamp and signal as readsb's does, but chooses differently which
-  to keep: of 1,296 frames, readsb's kept 833 and aggd's 720, 612 of
-  them the same. The full stream was identical, all 1,296
-  (`tools/beast_out_probe.py`). readsb also sends an empty Mode A/C
+  timestamp and signal as readsb's does, and keeps a frame by its kind,
+  as measured on readsb's output for each: a position when it changes,
+  or after half the interval; velocity, DF0, DF4 and DF20 once an
+  interval; identification, target state, operational status and DF11
+  once in four;
+  DF21 on a change or once an interval; the rest always. A copy relayed
+  by another receiver is judged like any other frame, and the reduced
+  BaseStation output keeps the same messages. MLAT results go to the
+  reduced streams only with `--forward-mlat-reduced`, which readsb does
+  not do. On a replay of adsb.win's input aggd's reduced Beast
+  stream carried 0.88 of readsb's and the BaseStation 0.87 (before these
+  rules 0.68 and 0.70), most kinds within 1 to 2 %; what is left is
+  copies of an airborne position arriving almost together, and DF11 and
+  DF20 passed a little sooner. The full stream was identical, all 1,296
+  frames (`tools/beast_out_probe.py`). readsb also sends an empty Mode A/C
   frame as a keep-alive every few seconds; aggd sends one only after
   30 s of silence.
 - A consumer too slow for an output stream stays connected and loses
@@ -469,7 +500,10 @@ On the recorded traffic, in rough order of how often:
   and on a busy network a consumer of the full stream was cut off every
   couple of seconds (600 feeders: 17 connections in 30 s; one since).
 - `stats.json` has every key readsb has, but the CPR and CPU breakdowns are
-  zero or approximate.
+  zero or approximate. Its windows end at the latest 10 s sample, and a
+  copy of a position heard through another receiver counts in
+  `position_count_duplicate`, as readsb counts it; on the replay the
+  rates agree to within 1 to 2 %.
 - Mode A/C: `--modeac` is accepted and, as with readsb on an aggregator,
   changes nothing shown: 180 Mode A/C messages sent to readsb with
   `--modeac` produced no aircraft and no message count.
@@ -483,7 +517,7 @@ On the recorded traffic, in rough order of how often:
   frames built from the standard's layout (`tools/uat_probe.py`), sent to
   both; no recorded UAT traffic was available.
 - Traces: which positions become points is readsb's rule as far as it
-  could be measured (the list is at `trace::due`), and on scripted
+  could be measured (the list is at `trace::due_after`), and on scripted
   flights the two keep the same points at the same moments
   (`tools/trace_probe.sh`). At first aggd kept a point every interval
   and at 2 degrees or 200 ft of change, and an operator's shadow run
@@ -520,6 +554,19 @@ On the recorded traffic, in rough order of how often:
   (callsign, squawk, selected altitude and the rest), as in readsb's
   files; they were kept once a minute at first, and stamped so that
   hardly any was ever shown.
+- Traces on adsb.win's network, about 19,000 aircraft: day files
+  held a median 88 % of readsb's points per aircraft. readsb keeps the
+  interval's point at the last position before the interval would pass,
+  judged from the time since the previous position (with positions every
+  0.5, 1, 2.5 and 4 s it left gaps of 29.6, 29.1, 27.6 and 28.1 s at an
+  interval of 30), and below 10,000 ft a change of 5 kt in ground speed
+  keeps a point. With both, on replays of that network's input, aggd has
+  97.6 % of readsb's points (per aircraft a median of 99 %) on a half
+  hour the rules were not fitted to; 71.5 % of readsb's points have one
+  of aggd's within 1.5 s. Times are written in hundredths of a second, as
+  readsb's are, `dbFlags` with every database entry, and the detail
+  points carry `ias`, wind, temperatures, `track_rate` and
+  `nav_altitude_fms` as well.
 - Day files (`--write-globe-history`) keep what is in them. A day file
   is written from the table, and at first was simply replaced: after
   a start without `--write-state` the day's earlier points were lost
@@ -528,7 +575,9 @@ On the recorded traffic, in rough order of how often:
   (214 of 493), and with `--trace-hours` under 24 whatever had aged
   out. Now the file is read first in those cases and its points stay
   (0 files lost points in the same trials). A day begun by readsb in a
-  shared directory is carried on the same way.
+  shared directory is carried on the same way: in a test on 9,282 day
+  files readsb had written, every one of its points was kept at the same
+  millisecond.
 - Trace files on disk (`--write-traces`): readsb's `trace_recent` is
   rewritten about every 4 s while the aircraft adds points, as aggd's
   is; it holds 92 points where aggd's holds the 142 the HTTP server
@@ -539,6 +588,34 @@ On the recorded traffic, in rough order of how often:
   always hold the whole trace. readsb leaves the files of aircraft it no
   longer keeps; aggd removes them as their traces age out, and at start
   those of aircraft it did not restore.
+- Positions on a large network, where some transponders lie and some
+  addresses are flown by two aircraft at once. aggd puts a position out
+  only once `--json-reliable` is met (2 with `--write-globe-history`,
+  as readsb), and was taught these rules from readsb's output on probes
+  and captured traffic: a position message with both CPR fields zero
+  places nothing; a surface position is believed only within 500 km of
+  the place it was read against; a BaseStation or MLAT position must be
+  reachable from the current one (a far one waits until that is 40 s
+  old), and is dated by the time it states;
+  a track the aircraft's own pairs keep placing out of reach, in the
+  air or on the ground, is dropped for them after 70 s; a far fix is
+  not confirmed by another resting on the same message or the same
+  other half; a pair whose halves, each read as the newer, give places
+  further apart than the aircraft can have flown is no place; and a far
+  pair against a place a BaseStation feed or MLAT gave, whose message
+  read alone lands near that place, is held until 34 new messages agree
+  on its place. Two deliberate differences: during that hold aggd shows
+  the feed's place, where readsb shows the message read alone; and an
+  aircraft already shown when its halves go bad is placed by its
+  messages read alone, where readsb shows none.
+- Fields last 60.5 s after the message that set them: readsb drops one
+  somewhere in the second after it is 60 s old (written every 0.1 s, it
+  showed a position 60.56 s old and not 60.66). `gpsOkBefore`,
+  `gpsOkLat` and `gpsOkLon` appear when an aircraft's NACp falls below 3
+  after being 3 or more, once that is 90 s old, and go when NACp is good
+  again or 900 s after; on the replay 370 aircraft showed them in both,
+  56 in readsb only and 53 in aggd only. `calc_track` is not shown for
+  an aircraft on the ground, as readsb does not.
 - Not present: raw/ASTERIX/Kinetic/VRS formats, the range outline,
   `globeRates.json`, tar1090's `chunks/` history (traces are used
   instead), Comm-B registers beyond 2,0 3,0 4,0 5,0 6,0.
