@@ -775,126 +775,118 @@ fn apart_m(a: &Point, b: &Point) -> f64 {
     dlat.hypot(dlon)
 }
 
-/// Whether the position `p` adds enough to the trace, whose newest point
-/// is `last`, to be kept. This is readsb's rule (3.16, `--json-trace-interval`
-/// 10, 20 and 30) as far as it could be measured from outside, with
-/// scripted flights that each changed one thing at one rate
-/// (`aggbench flight`, 2 positions a second; `tools/trace_probe.sh`
-/// plays them to both), and the whole then compared on live traffic:
-///
-/// - a point every `interval`; in a `dense` minute every second if the
-///   aircraft is somewhere else than at the last point, and every three
-///   where it is not (hovering, parked; at 1 and 2 kt, as its place
-///   came to change, every 1.5 to 3 s);
-/// - a change between ground and air;
-/// - altitude: 75 ft and more up to 7,000 ft, 200 ft up to 12,000 ft,
-///   375 ft above (a climb at 1,000 ft/min: a point every 4.5 s, 11 s
-///   and 19.5 s); and less than that once it has lasted, when the
-///   change times the seconds it took passes 31.25, 62.5 and 200 times
-///   the interval's seconds (at 30 s, 500 ft/min above 12,000 ft is a
-///   point every 27 s at 225 ft; the constants held at 10 and 20 s);
-/// - track: any turn once the degrees, times the seconds it took and
-///   half a second more, reach 18 (0.1, 1 and 4 degrees a second: a
-///   point every 13.5, 4 and 2 s), and a sharp one sooner: 10 degrees
-///   in half a second, 8.75 in one, 7.5 in one and a half (10 and 14
-///   degrees a second: a point every second; 8, 7 and 6: every 1.5 s).
-///   Nineteen rates from 0.07 to 20 degrees a second were flown; the
-///   same at 100 and 500 kt and at every interval;
-/// - ground speed: 10 kt, at any interval;
-/// - vertical rate: more than 200 ft/min different from the last point's
-///   (256 was kept and 192 not, and 224 in live traffic: a transponder
-///   whose rate jitters in level flight gets a point every second or two);
-/// - on the ground, by speed: once the knots, times the seconds and
-///   half a second more, reach 80 (30, 40, 60 and 70 kt: a point every
-///   2.5, 1.5, 1 and 1 s; from 80 kt every position), and when slower
-///   once they reach 18.5 and a tenth of the interval has passed (1 and
-///   2 kt: every 18 and 9 s; 5 to 20 kt: every 3.5 s at 30 s). A turn
-///   on the ground brought no points of its own.
-///
-/// Those flights sent a position every 0.5 s, and readsb looks ahead by
-/// the time since the position before (`due_after`): its "half a second
-/// more" is that. On real traffic, positions 1 to 3 s apart, the interval's
-/// point comes before 30 s and taxiing aircraft get points sooner. Ground
-/// speed changes count from 5 kt below 10,000 ft. Fitted on positions
-/// readsb took from an hour of bhs1's input (`fit_against_readsb`): aggd
-/// kept 89.8 % as many points as readsb before, 97.1 % now.
-///
-/// Not matched: readsb also keeps a point 350 ft from the last above
-/// 12,000 ft about one time in four, by a rule not found; and an
-/// aircraft that sends no track gets points from a track readsb works
-/// out from its positions.
+/// Up to this altitude a change of 5 kt in ground speed counts, above it 10.
 const LOW_GS_STEP_FT: i32 = 10_000;
 
-#[cfg(test)]
-pub fn due(last: &Point, p: &Point, interval: Ms, dense: bool) -> bool {
-    due_after(last, p, interval, dense, 500)
+/// Which position a new one makes readsb keep, if any.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Keep {
+    No,
+    /// the new position
+    This,
+    /// the one before it, the last while the change was still small (the
+    /// new one is then judged against that)
+    Before,
 }
 
-/// `due`, knowing the time since the position heard before `p` (`gap`).
-/// readsb keeps the interval's point at the last position before the
-/// interval would be passed, going by that gap: level flights at a
-/// position every 0.5, 1, 2.5 and 4 s had points 29.6, 29.1, 27.6 and
-/// 28.1 s apart, and at random gaps of 0.5 to 5 s 26.2 to 30.0
-/// (`cadence_probe.py` in the capture-replay set). At an even 0.5 s from
-/// the last point, 30.0 (29.5 and 0.5 are not past 30).
-pub fn due_after(last: &Point, p: &Point, interval: Ms, dense: bool, gap: Ms) -> bool {
-    let dt_ms = p.t.saturating_sub(last.t);
-    // (times are kept in tenths of a second)
+/// What the position `p` adds to a trace whose newest point is `last`:
+/// readsb's rule (3.16, `--json-trace-interval` 30; 10 and 20 where said)
+/// as far as it could be measured from outside, from scripted flights that
+/// each changed one thing at one rate (`tools/trace_probe.sh`, `spacings`
+/// below) and from which positions it kept of all it took on bhs1's input.
+///
+/// readsb does not look ahead. A new position that is past a limit makes it
+/// keep the one *before*, the last inside the limit; a few smaller changes
+/// keep the new one:
+///
+/// - the interval passed: the one before (9,119 of 9,121 on that input);
+/// - altitude: the new one at 75 and 100 ft up to 7,000 ft and at 200 and
+///   225 ft up to 12,000, the one before from 125 and 250 ft, and from
+///   400 ft above 12,000. A slow drift keeps the new one, when the change
+///   times the seconds it took passes 31.25, 62.5 and 200 times the
+///   interval's seconds;
+/// - track: the one before, once degrees times seconds pass 20 (0.1, 1 and
+///   4 degrees a second: a point every 13.5, 4 and 2 s); a sharp turn, 10
+///   degrees in half a second to 7.5 in one and a half, the new one;
+/// - on the ground, the one before: at 40 m from the last point, or at
+///   about 9 once a tenth of the interval has passed;
+/// - ground speed (10 kt, 5 below 10,000 ft), vertical rate (more than
+///   200 ft/min), leaving and reaching the ground: the new one;
+/// - in a `dense` minute the new one every second, if the aircraft is
+///   somewhere else than at the last point, and every three if not.
+///
+/// Not matched: slow taxiing on a BaseStation feed (at 5 kt, a position
+/// every 2 s, readsb kept one in three and this rule keeps each).
+pub fn keep(last: &Point, p: &Point, interval: Ms, dense: bool) -> Keep {
+    // both to the hundredth, as a trace keeps the last point's time: a feed's
+    // whole seconds put positions exactly 30 s or 20 degree-seconds on, not
+    // past the limit, and must not read as milliseconds past it
+    let dt_ms = (p.t / 10).saturating_sub(last.t / 10) * 10;
     if dt_ms < 100 {
-        return false;
+        return Keep::No;
     }
     let dt = dt_ms as f64 / 1000.0;
     let every = interval as f64 / 1000.0;
-    // the time since the position before this one, which readsb adds to
-    // the time since the last point wherever it looks ahead (the probes'
-    // positions came every 0.5 s, which the rules first measured had as a
-    // constant; on real traffic they come every 1 to 3 s and more)
-    let ahead = dt + gap as f64 / 1000.0;
     let ground = p.alt == GROUND;
     if ground != (last.alt == GROUND) {
-        return true;
+        return Keep::This;
     }
     let still = ground && (p.gs == u16::MAX || p.gs < 10);
     // (an aircraft standing still: 30 s at 30, and 18 to 20 s at 10)
     let every_ms = if still { interval.max(20_000) } else { interval };
-    if dt_ms >= every_ms || dt_ms + gap > every_ms {
-        return true;
+    if dt_ms > every_ms {
+        return Keep::Before;
     }
+    let mut keep = Keep::No;
     if dense && (dt_ms >= 3000 || (dt_ms >= 1000 && (p.lat, p.lon) != (last.lat, last.lon))) {
-        return true;
-    }
-    if !ground && p.track != u16::MAX && last.track != u16::MAX {
-        let turn = angle_diff(p.track as f32 / 10.0, last.track as f32 / 10.0) as f64;
-        if turn * ahead >= 18.0 || (dt <= 1.5 && turn >= 11.25 - 2.5 * dt) {
-            return true;
-        }
+        keep = Keep::This;
     }
     if ground {
-        // (without a speed, the distance: a knot for a second is 0.514 m)
-        let run = if p.gs != u16::MAX { p.gs as f64 / 10.0 * ahead } else { apart_m(last, p) / 0.514_444 + gap as f64 / 1000.0 };
-        return run >= 80.0 || (run >= 18.5 && ahead >= (every / 10.0).max(2.0) + 0.75);
+        let run = apart_m(last, p);
+        // (the second wait is a tenth of the interval: at 10 s, 2.5 to 3 s)
+        return if run >= 40.0 || (run >= 9.4 && dt >= (every / 10.0).max(2.0) + 0.75) { Keep::Before } else { keep };
+    }
+    if p.track != u16::MAX && last.track != u16::MAX {
+        let turn = angle_diff(p.track as f32 / 10.0, last.track as f32 / 10.0) as f64;
+        if turn * dt > 20.0 {
+            return Keep::Before;
+        }
+        if dt <= 1.5 && turn >= 11.25 - 2.5 * dt {
+            keep = Keep::This;
+        }
     }
     // barometric altitude where both points have it, else geometric
     let (alt, was) = if p.alt != NONE && last.alt != NONE { (p.alt, last.alt) } else { (p.alt_geom, last.alt_geom) };
     if alt != NONE && was != NONE {
         let change = (alt - was).abs() as f64;
-        let (at_once, lasting) = if alt <= 7000 {
-            (50.0, 31.25)
+        let (this, before, lasting) = if alt <= 7000 {
+            (75.0, 125.0, 31.25)
         } else if alt <= 12_000 {
-            (175.0, 62.5)
+            (200.0, 250.0, 62.5)
         } else {
-            (350.0, 200.0)
+            (400.0, 400.0, 200.0)
         };
-        if change > at_once || change * dt > lasting * every {
-            return true;
+        if change >= before {
+            return Keep::Before;
+        }
+        if change >= this || change * dt > lasting * every {
+            keep = Keep::This;
         }
     }
     // ground speed: 10 kt, and 5 kt low down
     let low = { let a = if p.alt != NONE { p.alt } else { p.alt_geom }; a != NONE && a <= LOW_GS_STEP_FT };
     if p.gs != u16::MAX && last.gs != u16::MAX && (p.gs as i32 - last.gs as i32).abs() >= if low { 50 } else { 100 } {
-        return true;
+        keep = Keep::This;
     }
-    p.rate != i16::MIN && last.rate != i16::MIN && (p.rate as i32 - last.rate as i32).abs() > 200
+    if p.rate != i16::MIN && last.rate != i16::MIN && (p.rate as i32 - last.rate as i32).abs() > 200 {
+        keep = Keep::This;
+    }
+    keep
+}
+
+#[cfg(test)]
+pub fn due(last: &Point, p: &Point, interval: Ms, dense: bool) -> bool {
+    keep(last, p, interval, dense) != Keep::No
 }
 
 /// The aircraft as a trace point would record it now.
@@ -981,9 +973,19 @@ pub fn add(a: &mut Aircraft, now: Ms, interval: Ms) {
             }
         }
         let stale = silent >= GAP_STALE_MS;
-        let gap = prev.map_or(0, |q| now.saturating_sub(q.t()));
-        if !stale && !due_after(&last, &point, interval, dense, gap) {
-            return;
+        if !stale {
+            let mut k = keep(&last, &point, interval, dense);
+            if k == Keep::Before {
+                if let Some(prev) = prev.filter(|p| p.t() > last.t) {
+                    push(&mut a.trace, prev);
+                    a.trace_plain = a.trace_plain.saturating_add(1);
+                    last = prev.unpack();
+                    k = keep(&last, &point, interval, dense);
+                }
+            }
+            if k == Keep::No {
+                return;
+            }
         }
         if stale {
             point.flags |= FLAG_STALE;
@@ -1504,6 +1506,7 @@ mod rule_tests {
     #[allow(clippy::too_many_arguments)]
     fn fly(start: Point, secs: f64, ft_min: f64, deg_s: f64, kt_s: f64, interval: Ms, period_ms: u64) -> Vec<f64> {
         let mut last = start;
+        let mut before = start;
         let mut gaps = Vec::new();
         let mut ms = period_ms;
         while ms as f64 <= secs * 1000.0 {
@@ -1519,10 +1522,18 @@ mod rule_tests {
                 track: if start.track == u16::MAX { u16::MAX } else { (((start.track as f64 / 10.0 + deg_s * s).rem_euclid(360.0)) * 10.0).round() as u16 },
                 ..start
             };
-            if due(&last, &p, interval, false) {
+            // (as `add` does)
+            let mut k = keep(&last, &p, interval, false);
+            if k == Keep::Before && before.t > last.t {
+                gaps.push((before.t - last.t) as f64 / 1000.0);
+                last = before;
+                k = keep(&last, &p, interval, false);
+            }
+            if k != Keep::No {
                 gaps.push((p.t - last.t) as f64 / 1000.0);
                 last = p;
             }
+            before = p;
             ms += period_ms;
         }
         gaps.remove(0);
@@ -1558,14 +1569,15 @@ mod rule_tests {
         assert!(!due(&last, &p, 30_000, true));
         p.t += 500;
         assert!(due(&last, &p, 30_000, true) && !due(&last, &p, 30_000, false));
-        p.t = T + 29_500;
-        assert!(!due(&last, &p, 30_000, false));
         p.t = T + 30_000;
-        assert!(due(&last, &p, 30_000, false));
+        assert!(!due(&last, &p, 30_000, false));
+        // (past it, the one before is kept)
+        p.t = T + 30_500;
+        assert!(keep(&last, &p, 30_000, false) == Keep::Before);
         // (at an interval of 10 s readsb kept one every 18 to 20)
-        p.t = T + 19_500;
-        assert!(!due(&last, &p, 10_000, false));
         p.t = T + 20_000;
+        assert!(!due(&last, &p, 10_000, false));
+        p.t = T + 20_500;
         assert!(due(&last, &p, 10_000, false));
     }
 
@@ -1603,8 +1615,8 @@ mod rule_tests {
         assert!(!due(&p(11_975, 0), &p(12_175, 4), 30_000, false));
         // without a barometric altitude the geometric one is used
         let g = |alt: i32, s: u64| Point { alt: NONE, alt_geom: alt, ..p(0, s) };
-        assert!(due(&g(20_000, 0), &g(20_375, 4), 30_000, false));
-        assert!(!due(&g(20_000, 0), &g(20_350, 4), 30_000, false));
+        assert!(due(&g(20_000, 0), &g(20_400, 4), 30_000, false));
+        assert!(!due(&g(20_000, 0), &g(20_375, 4), 30_000, false));
     }
 
     /// Degrees a second and the seconds between points readsb kept.
@@ -1612,7 +1624,10 @@ mod rule_tests {
     fn a_turn_gets_points_the_sooner_the_faster_it_is() {
         for (rate, want) in [(0.1, 13.5), (0.15, 11.0), (0.2, 9.5), (0.25, 8.5), (0.5, 6.0), (0.7, 5.0), (1.0, 4.0), (1.5, 3.5), (2.0, 3.0), (2.5, 2.5), (3.0, 2.5), (4.0, 2.0), (6.0, 1.5), (7.0, 1.5), (8.0, 1.5), (10.0, 1.0), (14.0, 1.0)] {
             let gaps = fly(at(30_000), 90.0, 0.0, rate, 0.0, 30_000, 500);
-            assert!(gaps.iter().all(|g| *g == want), "{rate} degrees a second: {gaps:?}");
+            // (0.1 to 0.25 a position out: the flights' tracks came to
+            // readsb in steps of about 0.2 degrees, here they are exact)
+            let slack = if rate <= 0.25 { 0.5 } else { 0.0 };
+            assert!(gaps.iter().all(|g| (*g - want).abs() <= slack), "{rate} degrees a second: {gaps:?}");
         }
         // the same at any speed and interval
         let slow = Point { gs: 1000, ..at(3000) };
@@ -1626,7 +1641,7 @@ mod rule_tests {
     fn a_change_of_10_kt_or_of_200_ft_a_minute_gets_a_point() {
         // 0.5 kt/s: every 20 s; 0.2 kt/s is 6 kt in an interval: nothing
         assert!(all(&fly(at(30_000), 120.0, 0.0, 0.0, 0.5, 30_000, 500), 20.0));
-        assert!(all(&fly(at(30_000), 120.0, 0.0, 0.0, 0.2, 30_000, 500), 30.0));
+        assert!(all(&fly(at(30_000), 150.0, 0.0, 0.0, 0.2, 30_000, 500), 30.0));
         assert!(all(&fly(at(30_000), 30.0, 0.0, 0.0, 3.0, 30_000, 500), 3.5));
         // vertical rate, as readsb in live traffic: 224 ft/min apart kept, 192 not
         let (last, mut p) = (at(37_000), at(37_000));
@@ -1637,6 +1652,45 @@ mod rule_tests {
         assert!(due(&last, &p, 30_000, false));
         p.rate = i16::MIN;
         assert!(!due(&last, &p, 30_000, false));
+    }
+
+    /// What `add` keeps of positions 2 to 5 s apart, as a feed sends them
+    /// (each is seconds, feet, degrees), from bhs1's input and with the
+    /// times readsb kept: the position before a change well past its limit,
+    /// not the first past it.
+    #[test]
+    fn the_position_before_a_large_change_is_kept() {
+        let kept = |ps: &[(u64, i32, f32)]| {
+            let mut a = Aircraft::new(0x4ca123, T - 120_000);
+            a.rel = 1;
+            for &(s, alt, track) in ps {
+                let t = T + s * 1000;
+                a.pos = F { v: (45.0 + s as f64 * 0.002, 9.0), t, src: Source::Sbs, long: false };
+                a.alt_baro = F { v: alt, t, src: Source::Sbs, long: false };
+                a.track = F { v: track, t, src: Source::Sbs, long: false };
+                a.gs = F { v: 380.0, t, src: Source::Sbs, long: false };
+                add(&mut a, t, 30_000);
+            }
+            a.trace.all().0.iter().map(|p| (p.t() - T) / 1000).collect::<Vec<_>>()
+        };
+        assert_eq!(kept(&[(0, 17_050, 189.0), (2, 17_125, 189.0), (6, 17_275, 189.0), (8, 17_375, 189.0), (13, 17_575, 189.0)]), [0, 8]);
+        assert_eq!(kept(&[(0, 39_000, 166.0), (2, 39_000, 165.0), (4, 39_000, 164.0), (7, 39_000, 163.0)]), [0, 4]);
+        // exactly 30 s on is not past the interval, nor 20 degree-seconds
+        // past the turn, whatever the milliseconds
+        for ms in [0, 4, 9] {
+            let mut a = Aircraft::new(0x4ca123, T - 120_000);
+            a.rel = 1;
+            for (s, track) in [(0, 317.0), (5, 317.0), (10, 317.0), (15, 317.0), (20, 317.0), (26, 317.0), (30, 317.0), (35, 317.0), (40, 319.0), (45, 319.0)] {
+                let t = T + ms + s * 1000;
+                a.pos = F { v: (45.0 + s as f64 * 0.002, 9.0), t, src: Source::Sbs, long: false };
+                a.track = F { v: track, t, src: Source::Sbs, long: false };
+                a.alt_baro = F { v: 32_000, t, src: Source::Sbs, long: false };
+                add(&mut a, t, 30_000);
+            }
+            assert_eq!(a.trace.all().0.iter().map(|p| (p.t() - T) / 1000).collect::<Vec<_>>(), [0, 30, 40], "{ms} ms");
+        }
+        // a small one keeps the position that made it
+        assert_eq!(kept(&[(0, 5000, 189.0), (2, 5025, 189.0), (4, 5075, 189.0), (6, 5100, 189.0)]), [0, 4]);
     }
 
     /// Knots on the ground and the seconds between the points readsb kept.
@@ -1746,7 +1800,7 @@ mod rule_tests {
             a.rel = 1;
             for p in &ps {
                 let src = Source::Adsb;
-                let t = p.t;
+                let t = (p.t + 5) / 10 * 10;
                 a.pos = F { v: (p.lat, p.lon), t, src, long: false };
                 a.ground = F { v: p.ground, t, src, long: false };
                 if let Some(v) = p.alt { a.alt_baro = F { v, t, src, long: false }; }
@@ -1795,7 +1849,7 @@ mod rule_tests {
         assert_eq!(kept(&a), [(0.0, FLAG_STALE), (30.0, 0), (60.0, 0), (90.0, 0)]);
         let mut a = aircraft(30_000);
         hear(&mut a, 0.0, 40.0, 30_000);
-        hear(&mut a, 52.0, 100.0, 30_000);
+        hear(&mut a, 52.0, 100.5, 30_000);
         assert_eq!(kept(&a), [(0.0, FLAG_STALE), (30.0, 0), (40.0, 0), (70.0, 0), (100.0, 0)]);
         let mut a = aircraft(30_000);
         hear(&mut a, 0.0, 40.0, 30_000);
