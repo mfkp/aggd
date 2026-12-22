@@ -616,10 +616,12 @@ On the recorded traffic, in rough order of how often:
 - Fields last 60.5 s after the message that set them: readsb drops one
   somewhere in the second after it is 60 s old (written every 0.1 s, it
   showed a position 60.56 s old and not 60.66). `gpsOkBefore`,
-  `gpsOkLat` and `gpsOkLon` appear when an aircraft's NACp falls below 3
-  after being 3 or more, once that is 90 s old, and go when NACp is good
-  again or 900 s after; on the replay 370 aircraft showed them in both,
-  56 in readsb only and 53 in aggd only. `calc_track` is not shown for
+  `gpsOkLat` and `gpsOkLon` name the last position that came with a good
+  accuracy (NACp 3 or more) and appear once 17 messages more than 10 s
+  after it have said the accuracy is below 3 or the position is gone
+  (type code 0); they go with the next good position, or 900 s after the
+  one they name, and until then the aircraft stays listed however long it
+  is silent. `calc_track` is not shown for
   an aircraft on the ground, as readsb does not.
 - Not present: raw/ASTERIX/Kinetic/VRS formats, the range outline,
   `globeRates.json`, tar1090's `chunks/` history (traces are used
