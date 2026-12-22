@@ -236,17 +236,13 @@ pub struct Aircraft {
     pub adsb_pos: Ms,
     /// When the version was last set.
     pub ver_t: Ms,
-    /// when an extended squitter said it has no position to give
-    pub gps_lost: Ms,
-    /// GPS integrity lost (readsb's gpsOkBefore from NACp): when a status
-    /// message first gave NACp below 3 after one that gave 3 or more, and
-    /// where the aircraft was then (0: not lost)
-    pub nacp_lost: Ms,
-    pub nacp_lost_at: (f64, f64),
-    /// shown once a status message finds it lost for over 90 s
-    pub nacp_lost_shown: bool,
-    /// the last status message gave NACp 3 or more
-    pub nacp_good: bool,
+    /// The last position of its own that came while its stated accuracy was
+    /// good (readsb's gpsOkBefore, gpsOkLat and gpsOkLon; 0: none), and
+    /// how many messages since have said the accuracy or the position is
+    /// gone (see gps_bad)
+    pub gps_ok: Ms,
+    pub gps_ok_at: (f64, f64),
+    pub gps_bad: u8,
     pub gva: F<u8>,
     pub sda: F<u8>,
     pub pos: F<(f64, f64)>,
@@ -442,11 +438,9 @@ impl Aircraft {
             sbs_fed: false,
             adsb_pos: 0,
             ver_t: 0,
-            gps_lost: 0,
-            nacp_lost: 0,
-            nacp_lost_at: (0.0, 0.0),
-            nacp_lost_shown: false,
-            nacp_good: false,
+            gps_ok: 0,
+            gps_ok_at: (0.0, 0.0),
+            gps_bad: 0,
             gva: F::default(),
             sda: F::default(),
             pos: F::default(),
@@ -927,7 +921,7 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
         a.es_seen = now;
     }
     if m.df == 17 && m.tc == 0 && m.cpr.is_none() {
-        a.gps_lost = now;
+        gps_stated(a, false, now);
     }
     // An ADS-B aircraft is one whose own squitters place it, and it has a
     // 45 s clock, started when its version was set. Probed on readsb with
@@ -1141,7 +1135,9 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
     }
     if let Some(v) = op.nac_p {
         a.nac_p.accept(v, src, now);
-        nacp_integrity(a, v, now);
+        if m.df == 17 {
+            gps_stated(a, v >= GPS_GOOD_NACP, now);
+        }
     }
     if let Some(v) = op.sil {
         a.sil.accept(v, src, now);
@@ -1192,6 +1188,10 @@ pub fn apply(a: &mut Aircraft, m: &Msg, signal: u8, now: Ms, rx: u64, rx_ref: Op
         out.pos = position(a, &c, src, now, rx, rx_ref, key);
         if m.df == 17 && (out.pos == Pos::New || (out.pos == Pos::Duplicate && a.pos.src == Source::Adsb)) {
             a.adsb_pos = now;
+            if a.nac_p.get(now).map_or(false, |v| v >= GPS_GOOD_NACP) && a.pos_shown(now) {
+                a.gps_ok = now;
+                a.gps_ok_at = a.pos.v;
+            }
         }
         if out.pos == Pos::New {
             // what kind of source an aircraft is follows its position
@@ -1521,39 +1521,50 @@ fn held_against(a: &mut Aircraft, lat: f64, lon: f64, surface: bool, now: Ms, ke
     }
 }
 
-/// readsb's gpsOkBefore, gpsOkLat and gpsOkLon for an aircraft whose
-/// stated position accuracy fell (tools: gps_probe, gps_probe2 in the
-/// capture-replay set, against readsb in Docker):
-/// - NACp below 3 (0, 1 and 2; not 3 to 8) in a status message after one
-///   with 3 or more marks the moment and the place then held; an aircraft
-///   whose NACp was never good is never marked, and NIC alone (type code
-///   18 positions with NACp 9) marks nothing;
-/// - the fields show once a status message finds it so for over 90 s
-///   (with status every 5 s they appeared 91 to 96 s on), never if NACp
-///   is good again before;
-/// - they go with the first status message that gives 3 or more again,
-///   and 900 s after the moment whatever comes.
-fn nacp_integrity(a: &mut Aircraft, v: u8, now: Ms) {
-    if v >= 3 {
-        a.nacp_good = true;
-        a.nacp_lost = 0;
-        a.nacp_lost_shown = false;
+const GPS_GOOD_NACP: u8 = 3;
+/// Messages that say so before an aircraft's GPS counts as lost, and the
+/// most that are remembered.
+const GPS_BAD: u8 = 17;
+const GPS_BAD_MAX: u8 = 20;
+/// How long a good position speaks for itself (on readsb a message 10.4 s
+/// after one counts; at 10.0 s it did in one run and not in the next).
+const GPS_OK_FOR: Ms = 10_000;
+
+/// Count what an aircraft's own squitters say of its GPS, for readsb's
+/// gpsOkBefore, gpsOkLat and gpsOkLon. Found by feeding readsb in Docker
+/// about a hundred short histories:
+/// - bad is a NACp below 3 (0, 1 and 2; not 3 to 8) in an operational
+///   status or a target state message, or a squitter of type code 0, more
+///   than 10 s after the last position that came with a good NACp (an
+///   aircraft of version 0: the one its positions' type code implies). NIC
+///   alone (type code 18 with NACp 9) is not;
+/// - the fields show at the 17th, whether they come one a second (27 s
+///   after the last good position), one in 5 s (95 s) or one in 7 (126 s);
+///   and never for an aircraft that had no good position (one shown: the
+///   first pair, before any status, does not count);
+/// - the first good position hides them. A good NACp within 10 s of a good
+///   position takes one off the count, of which at most 20 are kept, so
+///   after a long loss and fewer than four of them the aircraft counts as
+///   lost again once 15 s pass without a good position, from that one on;
+/// - they last 900 s from the position they name, and as long as they show
+///   readsb lists the aircraft, silent or not (json::listed).
+fn gps_stated(a: &mut Aircraft, good: bool, now: Ms) {
+    let since = now.saturating_sub(a.gps_ok);
+    if a.gps_ok == 0 {
         return;
     }
-    if a.nacp_good && a.nacp_lost == 0 && a.pos.src != Source::Invalid {
-        a.nacp_lost = now;
-        a.nacp_lost_at = a.pos.v;
-    }
-    a.nacp_good = false;
-    if a.nacp_lost != 0 && now.saturating_sub(a.nacp_lost) > 90_000 {
-        a.nacp_lost_shown = true;
+    if good && since <= GPS_OK_FOR {
+        a.gps_bad = a.gps_bad.saturating_sub(1);
+    } else if !good && since > GPS_OK_FOR {
+        a.gps_bad = (a.gps_bad + 1).min(GPS_BAD_MAX);
     }
 }
 
 impl Aircraft {
-    /// readsb's gpsOk* fields from NACp: (when, lat, lon) while shown.
-    pub fn nacp_lost_shown(&self, now: Ms) -> Option<(Ms, f64, f64)> {
-        (self.nacp_lost_shown && now.saturating_sub(self.nacp_lost) <= 900_000).then(|| (self.nacp_lost, self.nacp_lost_at.0, self.nacp_lost_at.1))
+    /// readsb's gpsOk* fields: (when, lat, lon) while they show.
+    pub fn gps_lost(&self, now: Ms) -> Option<(Ms, f64, f64)> {
+        let since = now.saturating_sub(self.gps_ok);
+        (self.gps_ok != 0 && self.gps_bad >= GPS_BAD && since > 15_000 && since <= 900_000).then(|| (self.gps_ok, self.gps_ok_at.0, self.gps_ok_at.1))
     }
 }
 
@@ -2388,7 +2399,7 @@ impl Store {
             let mut s = s.lock();
             s.map.retain(|_, a| {
                 let idle = now.saturating_sub(a.seen);
-                if idle <= ttl || (a.pos.src == Source::Jaero && a.pos.valid(now)) {
+                if idle <= ttl || (a.pos.src == Source::Jaero && a.pos.valid(now)) || a.gps_lost(now).is_some() {
                     return true;
                 }
                 !a.trace.is_empty() && idle <= keep_trace
@@ -2706,6 +2717,74 @@ mod tests {
             t += 1000;
         }
         assert!(a.pos_valid(t - 1000) && dist_m(a.pos.v.0, a.pos.v.1, airport.0, airport.1) < 1_000.0, "at the end: {:?}", a.pos.v);
+    }
+
+    #[test]
+    fn gps_lost_shows_and_keeps_the_aircraft_listed_as_on_readsb() {
+        // every case and moment here was measured on readsb (gps_stated)
+        struct Run {
+            a: Aircraft,
+            shown: Vec<(u64, u64)>, // (second first shown, the second it names)
+        }
+        // each second: a pair of positions, then a status every `cad`
+        // (the first second only the status: the tests show a first pair,
+        // which --json-reliable 2 does not)
+        let run = |cad: u64, bad: std::ops::Range<u64>, pos_until: u64, es_until: u64, end: u64, tc0: bool, status: bool| {
+            let mut r = Run { a: Aircraft::new(1, T0), shown: vec![] };
+            for k in 0..end {
+                let t = T0 + k * 1000;
+                let lat = 45.0 + k as f64 * 0.002;
+                if k < pos_until && (k > 0 || !status) {
+                    for odd in [false, true] {
+                        feed(&mut r.a, &enc::airborne_position(1, lat, 9.0, 35000, odd, 11), t);
+                    }
+                } else if tc0 && k < es_until {
+                    feed(&mut r.a, &enc::raw_es(17, 5, 1, 0), t);
+                }
+                if status && k < es_until && k % cad == 0 {
+                    let nacp = if bad.contains(&k) { 0 } else { 9 };
+                    feed(&mut r.a, &enc::op_status(1, nacp, 3, 2, 2), t);
+                }
+                let now = t + 600;
+                let named = r.a.gps_lost(now).map(|g| (g.0 - T0) / 1000);
+                if let Some(s) = named {
+                    if r.shown.last().map_or(true, |x| x.1 != s) {
+                        r.shown.push((k, s));
+                    }
+                }
+            }
+            r
+        };
+        // 17 messages, whatever their rate
+        for (cad, at, from) in [(1, 47, 20), (2, 64, 20), (3, 81, 21), (5, 115, 20), (7, 147, 21)] {
+            assert_eq!(run(cad, 20..999, 999, 999, 160, false, true).shown, [(at, from)], "a status every {cad} s");
+        }
+        // type code 0, from the last position, with a NACp of 9 or none
+        for status in [true, false] {
+            assert_eq!(run(5, 999..999, 20, 999, 60, true, status).shown, [(46, 19)], "type code 0, status {status}");
+        }
+        assert!(run(5, 999..999, 20, 40, 120, true, true).shown.is_empty(), "too few of them");
+        // never good, never lost
+        assert!(run(1, 0..999, 999, 999, 100, false, true).shown.is_empty());
+        // good again for too short a time: lost again 15 s after the last good position
+        assert_eq!(run(5, 20..130, 150, 150, 200, false, true).shown, [(115, 20)], "19 bad, three taken off");
+        assert_eq!(run(5, 20..132, 152, 152, 200, false, true).shown, [(115, 20), (166, 151)], "20 bad, three taken off");
+        assert_eq!(run(5, 20..150, 180, 180, 220, false, true).shown, [(115, 20)], "good for 30 s");
+        assert_eq!(run(1, 20..80, 83, 83, 120, false, true).shown, [(47, 20), (97, 82)]);
+        assert_eq!(run(1, 20..80, 85, 85, 120, false, true).shown, [(47, 20)]);
+
+        // silent from 130 s: listed until 900 s after the position it names
+        let a = run(5, 20..999, 130, 130, 131, false, true).a;
+        let list = |a: &Aircraft, s: u64| crate::json::listed(a, T0 + s * 1000, 60_000);
+        assert!(list(&a, 180) && list(&a, 300) && list(&a, 919) && !list(&a, 922));
+        // and kept so long even where no trace holds it
+        let st = Store::new();
+        st.shard(1).lock().map.insert(1, Box::new(a));
+        st.expire(T0 + 900_000, 300_000, 0);
+        assert!(st.shard(1).lock().map.contains_key(&1));
+        // one that was never lost goes with its last minute
+        let a = run(5, 999..999, 130, 130, 131, false, true).a;
+        assert!(list(&a, 180) && !list(&a, 195));
     }
 
     #[test]

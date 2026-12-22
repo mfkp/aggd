@@ -256,19 +256,7 @@ pub fn aircraft(o: &mut String, a: &Aircraft, v: &View<'_>, extra: Option<(f64, 
                 a.rc,
                 a.pos.age_s(now)
             );
-            // an aircraft still transmitting whose ADS-B position stopped:
-            // where and when its GPS was last good
-            if a.pos.src == Source::Adsb && a.gps_lost > a.pos.t && a.pos.age_s(now) < 900.0 {
-                let _ = write!(
-                    o,
-                    ",\"gpsOkBefore\":{:.1},\"gpsOkLat\":{:.6},\"gpsOkLon\":{:.6}",
-                    a.pos.t as f64 / 1000.0,
-                    a.pos.v.0,
-                    a.pos.v.1
-                );
-            } else {
-                gps_ok(o, a, now);
-            }
+            gps_ok(o, a, now);
         }
     }
     if let Some(v) = a.version_shown(now) {
@@ -456,13 +444,18 @@ pub fn listed(a: &Aircraft, now: Ms, window: Ms) -> bool {
     // with a position or without, or with no field at all (an empty
     // MSG,8), and counts each line in messages; the position of the first
     // it does not show.
-    ((a.messages >= 2 || a.sbs_fed) && now.saturating_sub(a.checked) <= window) || (matches!(a.pos.src, Source::Jaero | Source::Mlat) && a.pos.valid(now))
+    // One showing gpsOkBefore stays for as long as it does, 900 s from that
+    // moment, however long it has been silent: on readsb with 791 s of
+    // silence as with 121 (and live after 531 s).
+    ((a.messages >= 2 || a.sbs_fed) && now.saturating_sub(a.checked) <= window)
+        || (matches!(a.pos.src, Source::Jaero | Source::Mlat) && a.pos.valid(now))
+        || a.gps_lost(now).is_some()
 }
 
-/// gpsOkBefore, gpsOkLat and gpsOkLon of an aircraft whose stated
-/// accuracy fell (track::nacp_integrity), as readsb writes them.
+/// gpsOkBefore, gpsOkLat and gpsOkLon of an aircraft whose GPS was lost
+/// (track::gps_stated), as readsb writes them.
 fn gps_ok(o: &mut String, a: &Aircraft, now: Ms) {
-    if let Some((t, lat, lon)) = a.nacp_lost_shown(now) {
+    if let Some((t, lat, lon)) = a.gps_lost(now) {
         let _ = write!(o, ",\"gpsOkBefore\":{:.1},\"gpsOkLat\":{lat:.6},\"gpsOkLon\":{lon:.6}", t as f64 / 1000.0);
     }
 }
