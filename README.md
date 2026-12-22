@@ -10,11 +10,12 @@ Status: experimental. Since late November 2026 this branch has run as a
 shadow beside [adsb.win](https://adsb.win)'s production readsb
 (3.16.15), on the same input from around 1000 feeders and up to 19,000
 aircraft, and the two have been compared field by field every ten
-minutes. With 19,000 aircraft it uses about readsb's CPU time (0.98
-of it over ten minutes on 2026-12-18), though without readsb's API
-traffic or consumers on its outputs, and about half its memory (2.3 GB
-against 4.3 GB); 0.5 to 0.6 % of fields differ. **It has not yet carried that network's
-traffic for its users.** Before that it was run beside readsb 3.16.21
+minutes. It uses about readsb's CPU time (an average of 0.83 of a core
+over three days, readsb 0.82 over the week around them), though without
+readsb's API traffic or consumers on its outputs, and about an eighth
+less memory (3.5 GB against 3.9 GB, after three days up); about 0.35 % of
+fields differ. **It has not yet carried that network's traffic for its
+users.** Before that it was run beside readsb 3.16.21
 on synthetic traffic, on recorded real traffic (25 minutes of one
 network's stream, about 700 aircraft, replayed to both), and live on
 that stream for eight hours at a time; the numbers are below. There
@@ -563,7 +564,11 @@ On the recorded traffic, in rough order of how often:
   keeps a point. With both, on replays of that network's input, aggd has
   97.6 % of readsb's points (per aircraft a median of 99 %) on a half
   hour the rules were not fitted to; 71.5 % of readsb's points have one
-  of aggd's within 1.5 s. Times are written in hundredths of a second, as
+  of aggd's within 1.5 s. Live it is less: over the first three full
+  days (2026-12-19 to 21) the day files held 96.5 % of readsb's points,
+  per aircraft a median of 95 %. In a sample of them, positions received
+  directly were at about 100 % and those from a BaseStation feed at
+  about 94 %, for a reason not yet found. Times are written in hundredths of a second, as
   readsb's are, `dbFlags` with every database entry, and the detail
   points carry `ias`, wind, temperatures, `track_rate` and
   `nav_altitude_fms` as well.
