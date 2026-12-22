@@ -518,7 +518,7 @@ On the recorded traffic, in rough order of how often:
   frames built from the standard's layout (`tools/uat_probe.py`), sent to
   both; no recorded UAT traffic was available.
 - Traces: which positions become points is readsb's rule as far as it
-  could be measured (the list is at `trace::due_after`), and on scripted
+  could be measured (the list is at `trace::keep`), and on scripted
   flights the two keep the same points at the same moments
   (`tools/trace_probe.sh`). At first aggd kept a point every interval
   and at 2 degrees or 200 ft of change, and an operator's shadow run
@@ -544,10 +544,9 @@ On the recorded traffic, in rough order of how often:
   in the air and a kilobyte of trace for every time one is lost).
   Counting those files too, aggd has 81.8 % of all the points readsb
   published in the 35 minutes (median 94 %, tenth percentile 30 %: the
-  aircraft heard briefly), the old rule 63.4 % (68 %, 19 %). readsb keeps a point 350 ft from the last above
-  12,000 ft about one time in four, where aggd waits for 375; an
-  aircraft that sends no track gets points from the track readsb works
-  out of its positions. `trace_recent` holds 92 points in readsb and
+  aircraft heard briefly), the old rule 63.4 % (68 %, 19 %). An aircraft
+  that sends no track gets points from the track readsb works out of its
+  positions. `trace_recent` holds 92 points in readsb and
   142 here. readsb wrote no day file in two and a half hours of running
   nor when stopped, so its day files were not compared: what is
   compared is what it publishes in `trace_recent` and `trace_full`.
@@ -555,23 +554,24 @@ On the recorded traffic, in rough order of how often:
   (callsign, squawk, selected altitude and the rest), as in readsb's
   files; they were kept once a minute at first, and stamped so that
   hardly any was ever shown.
-- Traces on adsb.win's network, about 19,000 aircraft: day files
-  held a median 88 % of readsb's points per aircraft. readsb keeps the
-  interval's point at the last position before the interval would pass,
-  judged from the time since the previous position (with positions every
-  0.5, 1, 2.5 and 4 s it left gaps of 29.6, 29.1, 27.6 and 28.1 s at an
-  interval of 30), and below 10,000 ft a change of 5 kt in ground speed
-  keeps a point. With both, on replays of that network's input, aggd has
-  97.6 % of readsb's points (per aircraft a median of 99 %) on a half
-  hour the rules were not fitted to; 71.5 % of readsb's points have one
-  of aggd's within 1.5 s. Live it is less: over the first three full
-  days (2026-12-19 to 21) the day files held 96.5 % of readsb's points,
-  per aircraft a median of 95 %. In a sample of them, positions received
-  directly were at about 100 % and those from a BaseStation feed at
-  about 94 %, for a reason not yet found. Times are written in hundredths of a second, as
-  readsb's are, `dbFlags` with every database entry, and the detail
-  points carry `ias`, wind, temperatures, `track_rate` and
-  `nav_altitude_fms` as well.
+- Traces on adsb.win's network, about 19,000 aircraft: day files first
+  held a median 88 % of readsb's points per aircraft, then, over three
+  full days (2026-12-19 to 21), 95 %, with positions from a BaseStation
+  feed the thinner. The rule had readsb looking ahead by the time since
+  the previous position. It does not: a position past the interval, or
+  well past a change of track or altitude, makes it keep the one before.
+  At a steady rate the two come to the same, so scripted flights had not
+  told them apart; feed positions 2 to 5 s apart did. Read off every
+  position readsb took and kept in 27 minutes of that network's input,
+  and replayed: 94 % of readsb's points have one of aggd's within 1.5 s
+  (73 % before), in a stretch the rule was fitted to and in one it was
+  not, and aggd has 103 % as many. The surplus is mostly aircraft on a
+  feed that taxi slowly or stand. readsb's day files also hold, for
+  aircraft in the air as the day ends, the last 47 s of every position
+  that its live traces drop again: 3 % of its points in the last hour.
+  Times are written in hundredths of a second, as readsb's are, `dbFlags`
+  with every database entry, and the detail points carry `ias`, wind,
+  temperatures, `track_rate` and `nav_altitude_fms` as well.
 - Day files (`--write-globe-history`) keep what is in them. A day file
   is written from the table, and at first was simply replaced: after
   a start without `--write-state` the day's earlier points were lost
@@ -621,8 +621,8 @@ On the recorded traffic, in rough order of how often:
   after it have said the accuracy is below 3 or the position is gone
   (type code 0); they go with the next good position, or 900 s after the
   one they name, and until then the aircraft stays listed however long it
-  is silent. `calc_track` is not shown for
-  an aircraft on the ground, as readsb does not.
+  is silent. `calc_track` is not shown for an aircraft on the ground, as
+  readsb does not.
 - Not present: raw/ASTERIX/Kinetic/VRS formats, the range outline,
   `globeRates.json`, tar1090's `chunks/` history (traces are used
   instead), Comm-B registers beyond 2,0 3,0 4,0 5,0 6,0.
