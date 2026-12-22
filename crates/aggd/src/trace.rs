@@ -818,7 +818,10 @@ pub enum Keep {
 /// Not matched: slow taxiing on a BaseStation feed (at 5 kt, a position
 /// every 2 s, readsb kept one in three and this rule keeps each).
 pub fn keep(last: &Point, p: &Point, interval: Ms, dense: bool) -> Keep {
-    let dt_ms = p.t.saturating_sub(last.t);
+    // both to the hundredth, as a trace keeps the last point's time: a feed's
+    // whole seconds put positions exactly 30 s or 20 degree-seconds on, not
+    // past the limit, and must not read as milliseconds past it
+    let dt_ms = (p.t / 10).saturating_sub(last.t / 10) * 10;
     if dt_ms < 100 {
         return Keep::No;
     }
@@ -1672,6 +1675,20 @@ mod rule_tests {
         };
         assert_eq!(kept(&[(0, 17_050, 189.0), (2, 17_125, 189.0), (6, 17_275, 189.0), (8, 17_375, 189.0), (13, 17_575, 189.0)]), [0, 8]);
         assert_eq!(kept(&[(0, 39_000, 166.0), (2, 39_000, 165.0), (4, 39_000, 164.0), (7, 39_000, 163.0)]), [0, 4]);
+        // exactly 30 s on is not past the interval, nor 20 degree-seconds
+        // past the turn, whatever the milliseconds
+        for ms in [0, 4, 9] {
+            let mut a = Aircraft::new(0x4ca123, T - 120_000);
+            a.rel = 1;
+            for (s, track) in [(0, 317.0), (5, 317.0), (10, 317.0), (15, 317.0), (20, 317.0), (26, 317.0), (30, 317.0), (35, 317.0), (40, 319.0), (45, 319.0)] {
+                let t = T + ms + s * 1000;
+                a.pos = F { v: (45.0 + s as f64 * 0.002, 9.0), t, src: Source::Sbs, long: false };
+                a.track = F { v: track, t, src: Source::Sbs, long: false };
+                a.alt_baro = F { v: 32_000, t, src: Source::Sbs, long: false };
+                add(&mut a, t, 30_000);
+            }
+            assert_eq!(a.trace.all().0.iter().map(|p| (p.t() - T) / 1000).collect::<Vec<_>>(), [0, 30, 40], "{ms} ms");
+        }
         // a small one keeps the position that made it
         assert_eq!(kept(&[(0, 5000, 189.0), (2, 5025, 189.0), (4, 5075, 189.0), (6, 5100, 189.0)]), [0, 4]);
     }
