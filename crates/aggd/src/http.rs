@@ -102,10 +102,21 @@ impl Cache {
     /// best encoding the client takes.
     fn get(&self, name: &str, ttl: Ms, enc: Enc, make: impl FnOnce() -> Vec<u8>) -> Arc<Vec<u8>> {
         let now = now_ms();
+        self.keep(name, now, |at| now.saturating_sub(at) < ttl, enc, make)
+    }
+
+    /// The document `name` made from what was taken at `at`: regenerated
+    /// for anything newer, at once. aircraft.json kept for a second of its
+    /// own, on top of the snapshot it is made from, came out up to a
+    /// second late, a little later each time, and then skipped one.
+    fn made_of(&self, name: &str, at: Ms, enc: Enc, make: impl FnOnce() -> Vec<u8>) -> Arc<Vec<u8>> {
+        self.keep(name, at, |have| have >= at, enc, make)
+    }
+
+    fn keep(&self, name: &str, at: Ms, fresh: impl FnOnce(Ms) -> bool, enc: Enc, make: impl FnOnce() -> Vec<u8>) -> Arc<Vec<u8>> {
         let mut m = self.map.lock();
-        let fresh = m.get(name).map_or(false, |e| now.saturating_sub(e.at) < ttl);
-        if !fresh {
-            m.insert(name.to_string(), Entry { at: now, plain: Arc::new(make()), gz: None, zst: None });
+        if !m.get(name).map_or(false, |e| fresh(e.at)) {
+            m.insert(name.to_string(), Entry { at, plain: Arc::new(make()), gz: None, zst: None });
         }
         let e = m.get_mut(name).unwrap();
         match enc {
@@ -188,7 +199,11 @@ fn route(ctx: &Ctx, path: &str, query: &str, enc: Enc) -> Resp {
             Ok((body, ctype)) => dynamic(body, ctype, enc),
             Err(e) => text(400, &format!("{e}\n")),
         },
-        "/aircraft.json" => cached("aircraft", ctx.cfg.json_every_ms, &|| ctx.snapshot(now).aircraft_json()),
+        "/aircraft.json" => {
+            let snap = ctx.snapshot(now);
+            let body = ctx.cache.made_of("aircraft", snap.now, enc, || snap.aircraft_json().into_bytes());
+            Resp { status: 200, ctype: "application/json", body, enc }
+        }
         "/receiver.json" => cached("receiver", 60_000, &|| ctx.receiver_json()),
         "/clients.json" => cached("clients", 1000, &|| ctx.reg.clients_json(now)),
         "/receivers.json" => cached("receivers", 1000, &|| ctx.reg.receivers_json(now)),
@@ -424,6 +439,29 @@ pub async fn listen(ctx: Arc<Ctx>, addr: String) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new snapshot is served by the first request after it, however
+    /// recently the last one was made; the same one is made once.
+    #[test]
+    fn a_new_snapshot_is_served_at_once() {
+        let (c, made) = (Cache::default(), std::cell::Cell::new(0));
+        let ask = |at: Ms, enc| {
+            c.made_of("aircraft", at, enc, || {
+                made.set(made.get() + 1);
+                at.to_string().into_bytes()
+            })
+        };
+        assert_eq!(*ask(1000, Enc::Plain), b"1000");
+        assert_eq!(*ask(1000, Enc::Plain), b"1000");
+        assert_eq!(made.get(), 1);
+        assert_eq!(*ask(2000, Enc::Plain), b"2000");
+        // compressed from the same document, not from an earlier one
+        assert_eq!(*ask(2000, Enc::Gzip), gzip(b"2000"));
+        assert_eq!(made.get(), 2);
+        // a request that took the snapshot before gets the newer one
+        assert_eq!(*ask(1000, Enc::Plain), b"2000");
+        assert_eq!(made.get(), 2);
+    }
 
     #[test]
     fn cors_origin_settings() {
