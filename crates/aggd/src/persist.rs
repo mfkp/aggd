@@ -170,7 +170,10 @@ struct DayFile {
 
 /// Write the day files of every aircraft in shards `from..to` whose
 /// trace has grown since its last write. Rendering happens under the
-/// shard lock, compression and file I/O after it is released.
+/// shard lock, compression and file I/O after it is released, a batch of
+/// aircraft at a time: a shard's day rendered whole held the lock for
+/// about half a second in the evening (some 15,000 aircraft in the air),
+/// and with it the second's aircraft list and the shard's messages.
 ///
 /// A day file is the day as the table has it, and the table does not
 /// always have the whole day: after a start without a state file it has
@@ -189,78 +192,96 @@ pub fn write_history(ctx: &Ctx, dir: &str, from: usize, to: usize) -> usize {
     let mut files = 0;
     let mut day_gz = Gz::new(flate2::Compression::new(4));
     for s in &ctx.store.shards()[from..to] {
-        let mut jobs: Vec<DayFile> = Vec::new();
-        {
-            let mut s = s.lock();
-            let s = &mut *s;
-            let live = s.map.values_mut().map(|a| (a.addr, a.db.clone(), &mut a.trace));
-            let gone = s.gone.iter_mut().map(|(addr, g)| (*addr, None, &mut g.trace));
-            for (addr, db, trace) in live.chain(gone) {
-                let n = trace.len();
-                if trace.written >= n {
-                    continue;
-                }
-                let db = db.or_else(|| ctx.db.as_ref().and_then(|d| d.describe(addr)));
-                let (points, details) = trace.all();
-                // every day that has an unwritten point gets its file rewritten
-                let first_day = points[trace.written].t() / DAY;
-                let last_day = points[n - 1].t() / DAY;
-                let mut noted = (trace.file_day, trace.file_more, trace.file_first);
-                for day in first_day..=last_day {
-                    let lo = points.partition_point(|p| p.t() / DAY < day);
-                    let hi = points.partition_point(|p| p.t() / DAY <= day);
-                    if lo == hi {
+        let due: Vec<u32> = {
+            let s = s.lock();
+            let live = s.map.values().map(|a| (a.addr, &a.trace));
+            live.chain(s.gone.iter().map(|(addr, g)| (*addr, &g.trace))).filter(|(_, t)| t.written < t.len()).map(|(addr, _)| addr).collect()
+        };
+        let mut due = due.into_iter().peekable();
+        while due.peek().is_some() {
+            let mut jobs: Vec<DayFile> = Vec::new();
+            let mut bytes = 0;
+            {
+                let mut s = s.lock();
+                let s = &mut *s;
+                for addr in due.by_ref() {
+                    let (db, trace) = match s.map.get_mut(&addr) {
+                        Some(a) => (a.db.clone(), &mut a.trace),
+                        None => match s.gone.get_mut(&addr) {
+                            Some(g) => (None, &mut g.trace),
+                            None => continue,
+                        },
+                    };
+                    let n = trace.len();
+                    if trace.written >= n {
                         continue;
                     }
-                    let (y, m, d) = civil(day * DAY);
-                    let hex = crate::json::hex(addr);
-                    let mut body = String::with_capacity((hi - lo) * 70 + 256);
-                    trace::render(addr, db.as_deref(), &points[lo..hi], &details, &mut body);
-                    let first = points[lo].t();
-                    let look = trace.file_day != day as u32 || trace.file_more || first > trace.file_first;
-                    noted = (day as u32, false, if trace.file_day == day as u32 { first.min(trace.file_first) } else { first });
-                    jobs.push(DayFile {
-                        addr,
-                        day: day as u32,
-                        path: format!("{dir}/{y:04}/{m:02}/{d:02}/traces/{}", &hex[hex.len() - 2..]),
-                        name: format!("trace_full_{hex}.json"),
-                        body,
-                        look,
-                    });
+                    let db = db.or_else(|| ctx.db.as_ref().and_then(|d| d.describe(addr)));
+                    let (points, details) = trace.all();
+                    // every day that has an unwritten point gets its file rewritten
+                    let first_day = points[trace.written].t() / DAY;
+                    let last_day = points[n - 1].t() / DAY;
+                    let mut noted = (trace.file_day, trace.file_more, trace.file_first);
+                    for day in first_day..=last_day {
+                        let lo = points.partition_point(|p| p.t() / DAY < day);
+                        let hi = points.partition_point(|p| p.t() / DAY <= day);
+                        if lo == hi {
+                            continue;
+                        }
+                        let (y, m, d) = civil(day * DAY);
+                        let hex = crate::json::hex(addr);
+                        let mut body = String::with_capacity((hi - lo) * 70 + 256);
+                        trace::render(addr, db.as_deref(), &points[lo..hi], &details, &mut body);
+                        bytes += body.len();
+                        let first = points[lo].t();
+                        let look = trace.file_day != day as u32 || trace.file_more || first > trace.file_first;
+                        noted = (day as u32, false, if trace.file_day == day as u32 { first.min(trace.file_first) } else { first });
+                        jobs.push(DayFile {
+                            addr,
+                            day: day as u32,
+                            path: format!("{dir}/{y:04}/{m:02}/{d:02}/traces/{}", &hex[hex.len() - 2..]),
+                            name: format!("trace_full_{hex}.json"),
+                            body,
+                            look,
+                        });
+                    }
+                    drop((points, details));
+                    trace.written = n;
+                    (trace.file_day, trace.file_more, trace.file_first) = noted;
+                    if bytes >= TRACE_BATCH_BYTES {
+                        break;
+                    }
                 }
-                drop((points, details));
-                trace.written = n;
-                (trace.file_day, trace.file_more, trace.file_first) = noted;
             }
-        }
-        // traces whose file held more than they did: looked at again next time
-        let mut more: Vec<(u32, u32)> = Vec::new();
-        for DayFile { addr, day, path, name, mut body, look } in jobs {
-            if std::fs::create_dir_all(&path).is_err() {
-                continue;
-            }
-            if look {
-                if let Some(whole) = gunzip(&format!("{path}/{name}")).and_then(|old| with_rows_of(&old, &body)) {
-                    body = whole;
-                    more.push((addr, day));
+            // traces whose file held more than they did: looked at again next time
+            let mut more: Vec<(u32, u32)> = Vec::new();
+            for DayFile { addr, day, path, name, mut body, look } in jobs {
+                if std::fs::create_dir_all(&path).is_err() {
+                    continue;
+                }
+                if look {
+                    if let Some(whole) = gunzip(&format!("{path}/{name}")).and_then(|old| with_rows_of(&old, &body)) {
+                        body = whole;
+                        more.push((addr, day));
+                    }
+                }
+                let gz = day_gz.compress(body.as_bytes());
+                let tmp = format!("{path}/.{name}.tmp");
+                if std::fs::write(&tmp, gz).is_ok() && std::fs::rename(&tmp, format!("{path}/{name}")).is_ok() {
+                    files += 1;
                 }
             }
-            let gz = day_gz.compress(body.as_bytes());
-            let tmp = format!("{path}/.{name}.tmp");
-            if std::fs::write(&tmp, gz).is_ok() && std::fs::rename(&tmp, format!("{path}/{name}")).is_ok() {
-                files += 1;
-            }
-        }
-        if !more.is_empty() {
-            let mut s = s.lock();
-            let s = &mut *s;
-            for (addr, day) in more {
-                let trace = match s.map.get_mut(&addr) {
-                    Some(a) => Some(&mut a.trace),
-                    None => s.gone.get_mut(&addr).map(|g| &mut g.trace),
-                };
-                if let Some(t) = trace.filter(|t| t.file_day == day) {
-                    t.file_more = true;
+            if !more.is_empty() {
+                let mut s = s.lock();
+                let s = &mut *s;
+                for (addr, day) in more {
+                    let trace = match s.map.get_mut(&addr) {
+                        Some(a) => Some(&mut a.trace),
+                        None => s.gone.get_mut(&addr).map(|g| &mut g.trace),
+                    };
+                    if let Some(t) = trace.filter(|t| t.file_day == day) {
+                        t.file_more = true;
+                    }
                 }
             }
         }
@@ -1484,6 +1505,69 @@ mod tests {
         assert!(one.keys().any(|k| k.starts_with("2026/11/16/traces/")) && one.keys().any(|k| k.starts_with("2026/11/17/traces/")));
         // all is written now: a second pass has nothing to do
         assert_eq!(write_history_all(&b, &scratch("hist"), 5), 0);
+    }
+
+    /// `n` aircraft of one shard, each with `points` points and nothing
+    /// yet in a day file.
+    fn one_shard(c: &Ctx, n: u32, points: u32) -> usize {
+        let of = |addr: u32| c.store.shards().iter().position(|s| std::ptr::eq(s, c.store.shard(addr))).unwrap();
+        let shard = of(0x400000);
+        for addr in (0x400000..).filter(|a| of(*a) == shard).take(n as usize) {
+            c.store.shard(addr).lock().map.insert(addr, flown(addr, points, NOON));
+        }
+        shard
+    }
+
+    /// Whoever wants the shard (the second's aircraft list, a message)
+    /// waits for a batch of its day files, not for all of them.
+    #[test]
+    fn a_shard_is_let_go_between_batches_of_day_files() {
+        let (c, dir) = (ctx(48 * HOUR), scratch("hist"));
+        // some 16 MB rendered: four batches
+        let shard = one_shard(&c, 120, 2000);
+        let (mut between, mut files) = (false, 0);
+        std::thread::scope(|s| {
+            let write = s.spawn(|| write_history(&c, &dir, shard, shard + 1));
+            while !write.is_finished() {
+                let done = c.store.shards()[shard].lock().map.values().filter(|a| a.trace.written > 0).count();
+                between |= done > 0 && done < 120;
+                std::thread::yield_now();
+            }
+            files = write.join().unwrap();
+        });
+        assert!(between, "the shard was held until every aircraft was rendered");
+        // every aircraft once for each day it flew, and nothing left over
+        assert_eq!((files, tree(&dir).len()), (120, 120));
+        assert_eq!(write_history(&c, &dir, shard, shard + 1), 0);
+    }
+
+    /// How long a pass over a shard keeps others from it:
+    /// cargo test --release -p aggd shard_wait -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn shard_wait() {
+        let (c, dir) = (ctx(48 * HOUR), scratch("hist"));
+        let shard = one_shard(&c, 600, 1500);
+        let (mut worst, mut held) = (0f64, 0f64);
+        let t = std::time::Instant::now();
+        std::thread::scope(|s| {
+            let write = s.spawn(|| write_history(&c, &dir, shard, shard + 1));
+            while !write.is_finished() {
+                let t = std::time::Instant::now();
+                drop(c.store.shards()[shard].lock());
+                let w = t.elapsed().as_secs_f64() * 1000.0;
+                (worst, held) = (worst.max(w), held + if w > 1.0 { w } else { 0.0 });
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        });
+        let mut sum = 0u32;
+        for (name, body) in tree(&dir) {
+            let mut crc = flate2::Crc::new();
+            crc.update(name.as_bytes());
+            crc.update(&body);
+            sum = sum.wrapping_add(crc.sum());
+        }
+        println!("pass {:.0} ms, longest wait for the shard {worst:.0} ms, waits in all {held:.0} ms, files {:08x}", t.elapsed().as_secs_f64() * 1000.0, sum);
     }
 
     #[test]
